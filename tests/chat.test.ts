@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createApp, type AppOptions } from "../src/app.js";
 import { DevPasswordLogin } from "../src/auth/login.js";
+import { FORMAT_JS } from "../src/chat/format.js";
 import { CHAT_JS } from "../src/chat/page.js";
 import { pool } from "../src/db/pool.js";
 import { todayLocal } from "../src/db/time.js";
@@ -111,14 +112,17 @@ describe("chat page", () => {
     expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
     expect(await page.text()).toContain('<script src="/chat/app.js"');
 
-    const script = await fetch(`${base}/chat/app.js`);
-    expect(script.status).toBe(200);
-    expect(script.headers.get("content-type")).toContain("javascript");
+    for (const path of ["/chat/app.js", "/chat/format.js"]) {
+      const script = await fetch(`${base}${path}`);
+      expect(script.status, path).toBe(200);
+      expect(script.headers.get("content-type")).toContain("javascript");
+    }
   });
 
-  it("the page script is valid JavaScript", () => {
+  it("the page scripts are valid JavaScript", () => {
     expect(() => new Function(CHAT_JS)).not.toThrow();
-    expect(CHAT_JS).toContain(String.raw`/^\s*\|.*\|\s*$/`); // backslashes kept (String.raw)
+    expect(() => new Function(FORMAT_JS)).not.toThrow();
+    expect(FORMAT_JS).toContain(String.raw`/^\s*\|.*\|\s*$/`); // backslashes kept (String.raw)
   });
 
   it("is off without an AI key (the plugin is unaffected)", async () => {
@@ -196,6 +200,8 @@ describe("answering with the AI", () => {
     expect(sent(0)[0].role).toBe("system");
     expect(sent(0)[0].content).toContain("Demo Account");
     expect(sent(0)[0].content).toContain(todayLocal());
+    // The briefing tells the AI how to lay out answers (cards, charts, follow-up questions).
+    for (const block of ["```kpi", "```chart", "```suggest"]) expect(sent(0)[0].content).toContain(block);
     expect(sent(0).at(-1)).toEqual({ role: "user", content: "How were my sales?" });
 
     // Second call: the AI's tool request replayed as received (signature kept), and the tool's result.

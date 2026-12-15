@@ -2,6 +2,7 @@
  * routes.ts: the CHAT COUNTER, our own chat page (no ChatGPT or Claude account needed).
  *
  *   GET  /chat              the chat page
+ *   GET  /chat/format.js    turns answers into tables, figure cards and charts (format.ts)
  *   GET  /chat/app.js       the page's script
  *   POST /chat/api/login    username + password, checked by the Saada Hisaab login API -> chat ticket (cookie)
  *   GET  /chat/api/me       "am I still signed in?"
@@ -21,6 +22,7 @@ import { messagePage, sendPage } from "../auth/login-page.js";
 import type { AiSettings } from "../config.js";
 import { answer, type ChatTurn } from "./agent.js";
 import { AiError, type AiProblem } from "./ai-client.js";
+import { FORMAT_JS } from "./format.js";
 import { CHAT_JS, CHAT_PAGE } from "./page.js";
 
 export interface ChatOptions {
@@ -137,12 +139,14 @@ export function chatRouter(o: ChatOptions): Router {
   router.get("/", (_req, res) => {
     res.status(200).set(PAGE_HEADERS).send(CHAT_PAGE);
   });
-  router.get("/app.js", (_req, res) => {
+  const script = (js: string) => (_req: Request, res: Response) => {
     res
       .status(200)
       .set({ "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff" })
-      .send(CHAT_JS);
-  });
+      .send(js);
+  };
+  router.get("/format.js", script(FORMAT_JS));
+  router.get("/app.js", script(CHAT_JS));
 
   // ---------- Signing in and out ----------
   // Same limit as the ChatGPT/Claude sign-in page: 20 tries per 15 minutes per visitor.

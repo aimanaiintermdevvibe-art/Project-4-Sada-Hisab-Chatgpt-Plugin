@@ -2,18 +2,20 @@
  * page.ts: what the customer sees at /chat. A sign-in card, then a chat window.
  *
  * Plain HTML, CSS and JavaScript (no framework, nothing loaded from other websites).
- * The script is served separately at /chat/app.js, so the page can forbid every other script (CSP).
- * The AI's answer is escaped before it is formatted (bold, lists, tables), so it can never inject HTML.
+ * Two scripts from our own address, so the page can forbid every other script (CSP):
+ *   /chat/format.js  turns an answer into tables, figure cards, charts and buttons (format.ts)
+ *   /chat/app.js     sign-in, sending questions, showing answers (below)
  */
+import { FORMAT_CSS } from "./format.js";
 
 const STYLE = `
   :root { color-scheme: light dark; --bg:#f4f6f8; --card:#fff; --text:#1d2433; --muted:#5b6475; --line:#d7dce3;
           --brand:#0f766e; --brand-text:#fff; --user:#0f766e; --user-text:#fff; --chip:#e3f1ee;
-          --error-bg:#fdecec; --error:#9f1d1d; }
+          --error-bg:#fdecec; --error:#9f1d1d; --warn-bg:#fdf3dc; }
   @media (prefers-color-scheme: dark) {
     :root { --bg:#12151b; --card:#1b2029; --text:#e8ebf0; --muted:#a3abb8; --line:#323a47;
             --brand:#2dd4bf; --brand-text:#06201d; --user:#115e56; --user-text:#effffc; --chip:#173a36;
-            --error-bg:#3a1d1d; --error:#fca5a5; }
+            --error-bg:#3a1d1d; --error:#fca5a5; --warn-bg:#3a2e12; }
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; }
@@ -41,33 +43,24 @@ const STYLE = `
   .who span { display:block; color:var(--muted); font-size:.85rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .ghost { background:transparent; color:var(--muted); border:1px solid var(--line); padding:6px 12px; font-weight:500; }
   #messages { overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:12px; }
-  .msg { max-width:min(700px, 92%); padding:10px 14px; border-radius:12px; overflow-wrap:anywhere; }
+  .msg { max-width:min(700px, 92%); padding:10px 14px; border-radius:12px; overflow-wrap:anywhere; min-width:0; }
   .msg.user { align-self:flex-end; background:var(--user); color:var(--user-text); white-space:pre-wrap; }
   .msg.assistant { align-self:flex-start; background:var(--card); border:1px solid var(--line); }
   .msg.error { align-self:center; background:var(--error-bg); color:var(--error); font-size:.9rem; }
-  .msg p { margin:0 0 8px; }
-  .msg p:last-child { margin-bottom:0; }
-  .msg ul, .msg ol { margin:4px 0 8px; padding-left:22px; }
-  .msg h3 { font-size:1rem; margin:8px 0 4px; }
-  .msg code { font-family:ui-monospace, Consolas, monospace; font-size:.9em; }
-  .msg hr { border:0; border-top:1px solid var(--line); margin:10px 0; }
-  .msg blockquote { margin:6px 0 8px; padding:6px 10px; border-left:3px solid var(--brand); background:var(--bg); border-radius:4px; }
-  .tablewrap { overflow-x:auto; margin:6px 0 8px; }
-  table { border-collapse:collapse; font-size:.92rem; }
-  th, td { border:1px solid var(--line); padding:5px 9px; text-align:left; white-space:nowrap; }
-  th { background:var(--bg); }
   .used { margin-top:8px; font-size:.78rem; color:var(--muted); }
   .typing { align-self:flex-start; color:var(--muted); font-size:.9rem; }
   .chips { display:flex; flex-wrap:wrap; gap:8px; }
-  .chip { background:var(--chip); color:var(--text); font-weight:500; padding:6px 12px; border-radius:999px; font-size:.9rem; }
+  .chip { background:var(--chip); color:var(--text); font-weight:500; padding:6px 12px; border-radius:999px; font-size:.9rem; text-align:left; }
   .bottom { border-top:1px solid var(--line); }
   form.ask { display:flex; gap:8px; align-items:flex-end; padding:12px 16px 6px; }
   form.ask textarea { resize:none; min-height:46px; max-height:160px; }
-  .fine { margin:0; padding:0 16px 12px; color:var(--muted); font-size:.78rem; text-align:center; }`;
+  .fine { margin:0; padding:0 16px 12px; color:var(--muted); font-size:.78rem; text-align:center; }
+  ${FORMAT_CSS}`;
 
 export const CHAT_PAGE = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Saada Hisaab Assistant</title><style>${STYLE}</style><script src="/chat/app.js" defer></script></head>
+<title>Saada Hisaab Assistant</title><style>${STYLE}</style>
+<script src="/chat/format.js" defer></script><script src="/chat/app.js" defer></script></head>
 <body>
 <main id="login" class="login" hidden>
   <div class="card">
@@ -101,18 +94,19 @@ export const CHAT_PAGE = `<!doctype html>
 <noscript>This page needs JavaScript.</noscript>
 </body></html>`;
 
-// String.raw keeps the backslashes in the regular expressions below exactly as written.
+// String.raw keeps any backslashes exactly as written.
 // (So this script must not contain backticks or a dollar sign followed by a brace.)
 export const CHAT_JS = String.raw`(() => {
   "use strict";
   const $ = (id) => document.getElementById(id);
+  const fmt = window.SHFormat;
   const KEY = "sh-chat-history";
   const SUGGESTIONS = [
     "What is today's sale?",
     "What is my net profit this year?",
     "Who owes me money?",
     "Show my sales by month this year",
-    "Which products are low on stock?",
+    "What are my expenses by account this year?",
     "How much cash and bank balance do I have?",
   ];
   const box = $("messages");
@@ -158,65 +152,6 @@ export const CHAT_JS = String.raw`(() => {
     } catch (e) {}
   }
 
-  // ---------- Safe formatting of the AI's answer (bold, lists, tables) ----------
-  // Everything is escaped first, so an answer can never add its own HTML or scripts.
-  const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-  const inline = (s) => esc(s)
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*\w])\*(?!\s)([^*]+?)\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/\x60([^\x60]+)\x60/g, "<code>$1</code>");
-  const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
-  const QUOTE = /^\s*>\s?/;
-  const BULLET = /^\s*[-*•]\s+/;
-  const NUMBER = /^\s*\d+[.)]\s+/;
-  const HEADING = /^\s*#{1,6}\s+/;
-  const isRow = (l) => /^\s*\|.*\|\s*$/.test(l);
-  const isSeparator = (l) => /^[\s|:-]+$/.test(l) && l.indexOf("-") !== -1;
-  const isPlain = (l) => l.trim() !== "" && !RULE.test(l) && !QUOTE.test(l) && !isRow(l) &&
-    !BULLET.test(l) && !NUMBER.test(l) && !HEADING.test(l);
-  const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
-
-  function table(rows) {
-    const hasHeader = rows.length > 1 && isSeparator(rows[1]);
-    const head = hasHeader
-      ? "<thead><tr>" + cells(rows[0]).map((c) => "<th>" + inline(c) + "</th>").join("") + "</tr></thead>"
-      : "";
-    const body = rows.slice(hasHeader ? 2 : 0).filter((r) => !isSeparator(r))
-      .map((r) => "<tr>" + cells(r).map((c) => "<td>" + inline(c) + "</td>").join("") + "</tr>").join("");
-    return '<div class="tablewrap"><table>' + head + "<tbody>" + body + "</tbody></table></div>";
-  }
-  function items(lines, tag, marker) {
-    return "<" + tag + ">" + lines.map((l) => "<li>" + inline(l.replace(marker, "")) + "</li>").join("") + "</" + tag + ">";
-  }
-  function render(md) {
-    const lines = String(md).replace(/\r/g, "").split("\n");
-    const out = [];
-    let i = 0;
-    const take = (test) => {
-      const block = [];
-      while (i < lines.length && test(lines[i])) block.push(lines[i++]);
-      return block;
-    };
-    while (i < lines.length) {
-      const line = lines[i];
-      if (!line.trim()) i++;
-      else if (RULE.test(line)) {
-        out.push("<hr>");
-        i++;
-      } else if (QUOTE.test(line)) {
-        const quoted = take((l) => QUOTE.test(l)).map((l) => inline(l.replace(QUOTE, "")));
-        out.push("<blockquote>" + quoted.join("<br>") + "</blockquote>");
-      } else if (isRow(line)) out.push(table(take(isRow)));
-      else if (BULLET.test(line)) out.push(items(take((l) => BULLET.test(l)), "ul", BULLET));
-      else if (NUMBER.test(line)) out.push(items(take((l) => NUMBER.test(l)), "ol", NUMBER));
-      else if (HEADING.test(line)) {
-        out.push("<h3>" + inline(line.replace(HEADING, "")) + "</h3>");
-        i++;
-      } else out.push("<p>" + take(isPlain).map(inline).join("<br>") + "</p>");
-    }
-    return out.join("");
-  }
-
   // ---------- The chat window ----------
   const label = (name) => String(name).replace(/^(get|list|search)_/, "").replace(/_/g, " ");
   function scrollDown() {
@@ -225,8 +160,11 @@ export const CHAT_JS = String.raw`(() => {
   function addMessage(role, text, tools) {
     const div = document.createElement("div");
     div.className = "msg " + role;
-    if (role === "assistant") div.innerHTML = render(text);
-    else div.textContent = text;
+    if (role === "assistant") {
+      // Tables, figure cards and charts (format.js). Everything in the answer is escaped there.
+      div.innerHTML = fmt.render(text);
+      if (div.querySelector(".chart, .kpis, table")) div.classList.add("wide");
+    } else div.textContent = text;
     if (tools && tools.length) {
       const used = document.createElement("div");
       used.className = "used";
@@ -234,6 +172,7 @@ export const CHAT_JS = String.raw`(() => {
       div.appendChild(used);
     }
     box.appendChild(div);
+    if (role === "assistant") fmt.attach(div); // charts are drawn once they are on the page (they need the width)
     scrollDown();
     return div;
   }
@@ -244,6 +183,13 @@ export const CHAT_JS = String.raw`(() => {
     box.appendChild(div);
     scrollDown();
     return div;
+  }
+  // Only the latest answer keeps its follow-up question buttons.
+  function keepLastSuggestions() {
+    const all = box.querySelectorAll(".suggest");
+    all.forEach((el, i) => {
+      if (i < all.length - 1) el.remove();
+    });
   }
   function welcome() {
     addMessage("assistant", "Assalam o Alaikum, **" + user.name + "**! Ask me anything about **" + user.businessName +
@@ -257,7 +203,7 @@ export const CHAT_JS = String.raw`(() => {
       b.type = "button";
       b.className = "chip";
       b.textContent = s;
-      b.addEventListener("click", () => ask(s));
+      b.setAttribute("data-ask", s);
       chips.appendChild(b);
     });
     box.appendChild(chips);
@@ -280,6 +226,7 @@ export const CHAT_JS = String.raw`(() => {
     box.replaceChildren();
     welcome();
     history.forEach((m) => addMessage(m.role, m.content));
+    keepLastSuggestions();
     q.focus();
   }
   function grow() {
@@ -295,6 +242,7 @@ export const CHAT_JS = String.raw`(() => {
     $("send").disabled = true;
     const chips = $("chips");
     if (chips) chips.remove();
+    box.querySelectorAll(".suggest").forEach((el) => el.remove());
     q.value = "";
     grow();
     addMessage("user", text);
@@ -321,6 +269,11 @@ export const CHAT_JS = String.raw`(() => {
   }
 
   // ---------- Buttons and keys ----------
+  // Suggested questions (on the welcome message and under answers) are buttons with data-ask.
+  box.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-ask]");
+    if (b) ask(b.getAttribute("data-ask"));
+  });
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const btn = $("login-btn");

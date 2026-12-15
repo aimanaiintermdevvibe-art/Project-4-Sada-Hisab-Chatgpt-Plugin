@@ -30,7 +30,7 @@ Requires PostgreSQL 17 and Node 22+.
 copy .env.example .env          # then fill in the passwords, OAUTH_SECRET and DEV_LOGIN_PASSWORD
 npm install
 npm run db:setup -- -BackupPath C:\path\to\sh_db.backup   # creates the DB, restores it, creates the read-only login
-npm test                         # 88 tests against the restored database (incl. the full OAuth flow and the chat page)
+npm test                         # 115 tests against the restored database (incl. the full OAuth flow and the chat page)
 npm run dev                      # http://localhost:3000, MCP endpoint /mcp (sign-in required)
 ```
 
@@ -98,10 +98,17 @@ then ask in plain words: "What is today's sale?", "What is my net profit this ye
 - **Free quota protection:** `CHAT_MESSAGES_PER_HOUR` per user (default 30), at most 6 AI rounds per question.
 - **Privacy:** questions and the figures the tools return are sent to the chosen AI provider. Free tiers may use
   them to improve the provider's products (Gemini's free tier says so); a paid tier avoids that.
+- **Formatted answers:** the AI adds headline figure cards, Markdown tables (numbers right-aligned, bold Total row),
+  charts (line for trends, bar for comparisons, a share bar for parts of a whole) and follow-up question buttons
+  when they help. The page draws them itself ([src/chat/format.ts](src/chat/format.ts), no outside library):
+  every chart has hover/keyboard details and a "Show data" table, works in dark mode, and everything the AI
+  writes is escaped, so an answer cannot inject HTML.
 - Without `AI_API_KEY` the page says it is not set up; the plugin is not affected.
 
-Code: [src/chat/](src/chat/) (`routes.ts` sign-in and API, `agent.ts` the AI loop, `ai-client.ts` the provider call,
-`page.ts` the page). Tests use a fake AI ([tests/chat.test.ts](tests/chat.test.ts)), so they need no key.
+Code: [src/chat/](src/chat/) (`routes.ts` sign-in and API, `agent.ts` the AI loop and its instructions,
+`ai-client.ts` the provider call, `page.ts` the page, `format.ts` tables, cards and charts). Tests use a fake AI
+([tests/chat.test.ts](tests/chat.test.ts)) and run the formatter directly ([tests/chat-format.test.ts](tests/chat-format.test.ts)),
+so they need no key.
 
 ## Deploy (demo): Supabase + Render
 

@@ -95,6 +95,39 @@ async function dataCoverage(caller: Caller): Promise<Coverage> {
 
 const span = (from: string | null, to: string | null) => (from && to ? `${from} to ${to}` : "no data yet");
 
+/**
+ * How answers are laid out. The chat page (format.ts) turns the three special blocks into figure cards,
+ * charts and buttons. Only for our chat page: ChatGPT and Claude format answers themselves.
+ */
+const FENCE = "```";
+const FORMAT_RULES = `How to format your answer (the chat page turns the blocks below into cards, charts and buttons):
+- Start with the direct answer in one short sentence, with the key figure in **bold**.
+- Money: "PKR 172,029.24" (thousands separators). Dates: "15 Dec 2026"; months: "Jan 2026".
+- For 1 to 4 headline figures (a total, profit, cash, amount owed), add a kpi block. Set "tone" only when the
+  figure is clearly good or bad for the business (a profit is "good"; a loss or overdue money is "bad"). Never set a
+  tone on plain totals such as sales, expenses, purchases or balances:
+${FENCE}kpi
+[{"label": "Net profit", "value": "PKR -229,327.74", "note": "Net loss, 1 Jan to 15 Dec 2026", "tone": "bad"}]
+${FENCE}
+- For 3 or more rows (invoices, customers, products, accounts, months), use a Markdown table with a header row.
+  Put a "Total" row last when it helps.
+- Add one chart only when it makes the answer clearer:
+  "line" = a trend over time with 3 or more points (days, weeks or months);
+  "bar" = comparing amounts across months, customers, products or accounts;
+  "share" = how one total splits into 2 to 6 parts (expenses by account, sales by payment mode). Never a pie.
+${FENCE}chart
+{"type": "bar", "title": "Net sales by month, 2026 (PKR)", "labels": ["2026-01", "2026-02", "2026-03"], "series": [{"name": "Net sales", "values": [30029.02, 24799.97, 3197]}]}
+${FENCE}
+  Copy every number exactly from the tool results, as plain numbers (no commas, no currency). Use months as
+  "YYYY-MM" and days as "YYYY-MM-DD". At most 3 series, only when they share the same unit. Never chart one or two numbers.
+  A chart comes with its own "Show data" table, so do not also write a table with the same numbers.
+- Turn a "warning" from a tool into one line starting with "> ⚠️".
+- End with up to 3 short follow-up questions the user may want to ask next:
+${FENCE}suggest
+["Show my expenses by account", "Who are my top 5 customers?"]
+${FENCE}
+- Keep the words short. Do not repeat in sentences what a table or chart already shows.`;
+
 async function briefing(caller: Caller): Promise<string> {
   const c = await dataCoverage(caller);
   return `You are the Saada Hisaab assistant, a chat helper inside Saada Hisaab.
@@ -112,10 +145,11 @@ Rules for this chat:
 - When asked to analyse, compare periods, point out the biggest items and the biggest changes,
   and explain what they mean in simple words.
 - Reply in the user's language (English, Urdu or Roman Urdu). Keep answers short and clear.
-  Use a small table only when listing several rows.
 - You can only read data. If asked to create, change or delete anything, explain that this chat is
   read-only and it must be done in Saada Hisaab.
-- Only help with this business and its data. Politely decline unrelated requests.`;
+- Only help with this business and its data. Politely decline unrelated requests.
+
+${FORMAT_RULES}`;
 }
 
 // ---------- Running the tools the AI asks for ----------
