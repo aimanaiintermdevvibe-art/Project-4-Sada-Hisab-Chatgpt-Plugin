@@ -33,6 +33,13 @@ async function main(): Promise<void> {
     console.error(`  MCP endpoint (OAuth): ${config.PUBLIC_BASE_URL}/mcp`);
     console.error(`  Sign-in: ${config.LOGIN_MODE === "api" ? "Saada Hisaab login API" : "dev password"}`);
     console.error(`  Dev shortcut: ${devShortcut}`);
+    console.error(
+      `  Chat page: ${
+        config.AI
+          ? `${config.PUBLIC_BASE_URL}/chat (AI: ${config.AI.provider}, ${[config.AI.model, ...config.AI.fallbackModels].join(" -> ")})`
+          : "off (set AI_API_KEY to turn it on)"
+      }`,
+    );
     console.error(`  Database: ${config.PG_HOST}/${config.DB_NAME} (ssl: ${config.PG_SSL})`);
     console.error(`  Allowed hosts: ${config.ALLOWED_HOSTS.join(", ")}`);
   });

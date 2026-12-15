@@ -163,8 +163,8 @@ const getSalesSummary = defineTool({
   title: "Get sales summary",
   description:
     "Summarises completed sales for a period, grouped by day, week, month, customer, product, payment mode " +
-    "or branch, with period totals and sale returns. Use it for 'how were sales this month', 'top customers', " +
-    "'best-selling products', or 'daily sales trend'.",
+    "or branch, with period totals and sale returns. Use it for 'what is today's sale' (from = to = today), " +
+    "'how were sales this month', 'top customers', 'best-selling products', or 'daily sales trend'.",
   input: {
     from: fromDate("Defaults to the start of the current year."),
     to: toDate("Defaults to today."),

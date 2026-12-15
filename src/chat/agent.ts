@@ -1,0 +1,206 @@
+/**
+ * agent.ts: the CHAT CLERK of our own chat page.
+ *
+ * For every question typed on /chat it:
+ *   1. writes a briefing for the AI: who is asking, today's date, which dates have data, the rules,
+ *   2. sends the conversation and the menu of 16 questions (tools) to the AI,
+ *   3. when the AI asks for data, runs that question in the locked drawer, with the SAME code as the
+ *      ChatGPT/Claude plugin (runReadTool), so the AI only ever sees this customer's business,
+ *   4. repeats until the AI writes its final answer (at most MAX_ROUNDS times).
+ * The business is always taken from the customer's sign-in, never from what the AI sends.
+ */
+import { z } from "zod";
+import type { Caller } from "../auth/caller.js";
+import { config, type AiSettings } from "../config.js";
+import { withTenant } from "../db/tenant.js";
+import { localDate, todayLocal } from "../db/time.js";
+import { ALL_TOOLS, INSTRUCTIONS } from "../server.js";
+import { runReadTool } from "../tools/framework.js";
+import { chatCompletion, type ChatMessage, type ToolCall, type ToolDefinition } from "./ai-client.js";
+
+/** Most AI calls for one question (each tool round is one call). Keeps free quota safe from loops. */
+const MAX_ROUNDS = 6;
+/** Longest tool result handed to the AI (characters). Very long lists are cut. */
+const MAX_TOOL_RESULT_CHARS = 40_000;
+
+/** One line of the conversation as the chat page sends it. */
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface ChatAnswer {
+  reply: string;
+  /** The questions (tools) that were run to answer, e.g. ["get_sales_summary"]. */
+  toolsUsed: string[];
+  /** The model that gave the last answer (the main one, or a backup when it was busy). */
+  model: string;
+}
+
+const TOOL_BY_NAME = new Map(ALL_TOOLS.map((t) => [t.name, t]));
+
+// ---------- The menu of 16 questions, in the format the AI expects ----------
+
+/** JSON Schema parts every provider accepts (Gemini is the strictest). Everything else is left out. */
+const SCHEMA_KEYS = ["type", "description", "enum", "minimum", "maximum", "minLength", "maxLength", "required"];
+
+/** Keeps only the portable parts of a JSON Schema; a default value is moved into the description. */
+function portableSchema(node: unknown): unknown {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return node;
+  const src = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of SCHEMA_KEYS) if (src[key] !== undefined) out[key] = src[key];
+  if (src.properties && typeof src.properties === "object") {
+    out.properties = Object.fromEntries(Object.entries(src.properties).map(([k, v]) => [k, portableSchema(v)]));
+  }
+  if (src.items) out.items = portableSchema(src.items);
+  if (src.default !== undefined) {
+    const description = typeof out.description === "string" ? out.description : "";
+    if (!/default/i.test(description)) out.description = `${description} Default: ${JSON.stringify(src.default)}.`.trim();
+  }
+  return out;
+}
+
+export const TOOL_DEFINITIONS: ToolDefinition[] = ALL_TOOLS.map((tool) => {
+  // io: "input" = fields with a default value are optional for the AI.
+  const schema = portableSchema(z.toJSONSchema(z.object(tool.input), { io: "input" })) as { properties?: object };
+  const hasDetails = Object.keys(schema.properties ?? {}).length > 0;
+  return {
+    type: "function",
+    function: { name: tool.name, description: tool.description, ...(hasDetails ? { parameters: schema } : {}) },
+  };
+});
+
+// ---------- The briefing ----------
+
+interface Coverage {
+  salesFrom: string | null;
+  salesTo: string | null;
+  booksFrom: string | null;
+  booksTo: string | null;
+}
+
+/** Which dates have data for this business, so the AI picks sensible periods without an extra call. */
+async function dataCoverage(caller: Caller): Promise<Coverage> {
+  const [row] = await withTenant(caller.tenantId, (db) =>
+    db.query<Coverage>(
+      `SELECT (SELECT min(${localDate('"createdAt"')}) FROM "Invoice" WHERE "tenantId" = $1 AND NOT "isDeleted") AS "salesFrom",
+              (SELECT max(${localDate('"createdAt"')}) FROM "Invoice" WHERE "tenantId" = $1 AND NOT "isDeleted") AS "salesTo",
+              (SELECT min(${localDate('"postedAt"')}) FROM "JournalEntry" WHERE "tenantId" = $1) AS "booksFrom",
+              (SELECT max(${localDate('"postedAt"')}) FROM "JournalEntry" WHERE "tenantId" = $1) AS "booksTo"`,
+    ),
+  );
+  return row ?? { salesFrom: null, salesTo: null, booksFrom: null, booksTo: null };
+}
+
+const span = (from: string | null, to: string | null) => (from && to ? `${from} to ${to}` : "no data yet");
+
+async function briefing(caller: Caller): Promise<string> {
+  const c = await dataCoverage(caller);
+  return `You are the Saada Hisaab assistant, a chat helper inside Saada Hisaab.
+You are talking to ${caller.fullName} (${caller.role}) of the business "${caller.businessName}".
+Today is ${todayLocal()} (${config.BUSINESS_TIMEZONE}).
+Sales invoices exist from ${span(c.salesFrom, c.salesTo)}. Accounting entries exist from ${span(c.booksFrom, c.booksTo)}.
+
+${INSTRUCTIONS}
+
+Rules for this chat:
+- Take every number from the tools. Never guess or invent figures.
+- Turn words like "today", "yesterday", "this week", "this month", "last month" or "this year" into exact
+  dates (YYYY-MM-DD) from today's date, and pass them to the tools as from/to.
+- If a period has no data, say so and mention the dates that do have data.
+- When asked to analyse, compare periods, point out the biggest items and the biggest changes,
+  and explain what they mean in simple words.
+- Reply in the user's language (English, Urdu or Roman Urdu). Keep answers short and clear.
+  Use a small table only when listing several rows.
+- You can only read data. If asked to create, change or delete anything, explain that this chat is
+  read-only and it must be done in Saada Hisaab.
+- Only help with this business and its data. Politely decline unrelated requests.`;
+}
+
+// ---------- Running the tools the AI asks for ----------
+
+/** Runs one tool call for this customer and returns the text handed back to the AI. */
+async function runTool(caller: Caller, call: ToolCall): Promise<string> {
+  const spec = TOOL_BY_NAME.get(call.function?.name);
+  if (!spec) return `Error: there is no tool named ${call.function?.name}.`;
+
+  let args: unknown;
+  try {
+    args = call.function.arguments ? JSON.parse(call.function.arguments) : {};
+  } catch {
+    return "Error: the tool arguments were not valid JSON.";
+  }
+  // The form checker: the same rules the plugin uses (real dates, limits in range, defaults filled in).
+  const parsed = z.object(spec.input).safeParse(args ?? {});
+  if (!parsed.success) return `Error: invalid input.\n${z.prettifyError(parsed.error)}`;
+
+  const result = await runReadTool(spec, caller, parsed.data);
+  const text = result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+  const out = result.isError ? `Error: ${text}` : text;
+  return out.length > MAX_TOOL_RESULT_CHARS
+    ? `${out.slice(0, MAX_TOOL_RESULT_CHARS)} ... (cut short: ask for a shorter period or a lower limit)`
+    : out;
+}
+
+/**
+ * The AI's tool request, to put back into the conversation. Its tool calls are kept exactly as received
+ * (Gemini 3+ rejects the next request if its thought signatures are missing); other extra fields are left
+ * out, because some providers reject fields they did not expect.
+ */
+function replayable(message: ChatMessage, calls: ToolCall[]): ChatMessage {
+  return {
+    role: "assistant",
+    content: typeof message.content === "string" && message.content ? message.content : null,
+    tool_calls: calls,
+    ...(message.extra_content ? { extra_content: message.extra_content } : {}),
+  };
+}
+
+// ---------- One question, start to finish ----------
+
+export async function answer(settings: AiSettings, caller: Caller, turns: ChatTurn[]): Promise<ChatAnswer> {
+  // For this one question: once a model has answered, keep using it (its thought signatures are in the conversation).
+  let ai = settings;
+  const messages: ChatMessage[] = [
+    { role: "system", content: await briefing(caller) },
+    // Only role and text are passed on from the chat page.
+    ...turns.map((t): ChatMessage => ({ role: t.role, content: t.content })),
+  ];
+  const toolsUsed: string[] = [];
+
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const { message: reply, model } = await chatCompletion(ai, messages, TOOL_DEFINITIONS);
+    if (model !== ai.model) {
+      const others = [settings.model, ...settings.fallbackModels].filter((m) => m !== model);
+      ai = { ...settings, model, fallbackModels: others };
+    }
+    const calls = Array.isArray(reply.tool_calls) ? reply.tool_calls : [];
+
+    // No tool requests = the AI has written its answer.
+    if (calls.length === 0) {
+      const text = typeof reply.content === "string" ? reply.content.trim() : "";
+      return {
+        reply: text || "Sorry, I could not find an answer. Please ask in a different way.",
+        toolsUsed: [...new Set(toolsUsed)],
+        model,
+      };
+    }
+
+    // Some providers leave out ids; the tool's answer must point at its request.
+    calls.forEach((call, i) => {
+      if (!call.id) call.id = `call_${round}_${i}`;
+    });
+    messages.push(replayable(reply, calls));
+    for (const call of calls) {
+      toolsUsed.push(call.function?.name);
+      messages.push({ role: "tool", tool_call_id: call.id, content: await runTool(caller, call) });
+    }
+  }
+
+  return {
+    reply: "This question needed too many steps. Please ask something more specific, for example one period at a time.",
+    toolsUsed: [...new Set(toolsUsed)],
+    model: ai.model,
+  };
+}

@@ -1,0 +1,342 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createApp, type AppOptions } from "../src/app.js";
+import { DevPasswordLogin } from "../src/auth/login.js";
+import { CHAT_JS } from "../src/chat/page.js";
+import { pool } from "../src/db/pool.js";
+import { todayLocal } from "../src/db/time.js";
+import { USER_A, USER_B } from "./helpers.js";
+
+// Our own chat page (/chat), with a fake AI provider that answers in the OpenAI Chat Completions format
+// (the format Gemini, Groq, DeepSeek and OpenAI all accept). No real AI, API key or quota is used.
+
+const PASSWORD = "test-password-123";
+const API_KEY = "test-ai-key-123456";
+
+// ---------- the fake AI ----------
+type FakeReply = { status?: number; body: unknown; delayMs?: number };
+let aiServer: http.Server;
+let aiUrl = "";
+let replies: FakeReply[] = [];
+let aiRequests: { path?: string; auth?: string; body: any }[] = [];
+
+const toolCall = (id: string, name: string, args: unknown, extra: Record<string, unknown> = {}): FakeReply => ({
+  body: {
+    choices: [
+      { message: { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) }, ...extra }] } },
+    ],
+  },
+});
+const text = (content: string): FakeReply => ({ body: { choices: [{ message: { role: "assistant", content } }] } });
+
+// ---------- our app ----------
+let appServer: http.Server;
+let base = "";
+let handler: http.RequestListener = () => {};
+const fakeAi = (fallbackModels: string[] = []) => ({
+  provider: "custom",
+  baseUrl: aiUrl,
+  model: "fake-model",
+  fallbackModels,
+  apiKey: API_KEY,
+  timeoutMs: 2_000,
+});
+const useApp = (options: Partial<AppOptions> = {}) => {
+  handler = createApp({ publicBaseUrl: base, loginVerifier: new DevPasswordLogin(PASSWORD), ai: fakeAi(), ...options });
+};
+const busy = (): FakeReply => ({ status: 503, body: [{ error: { code: 503, message: "This model is currently experiencing high demand.", status: "UNAVAILABLE" } }] });
+/** The model named in each call to the fake AI, in order. */
+const modelsCalled = () => aiRequests.map((r) => r.body.model as string);
+
+beforeAll(async () => {
+  aiServer = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c)).on("end", () => {
+      aiRequests.push({ path: req.url, auth: req.headers.authorization, body: JSON.parse(raw || "{}") });
+      const next = replies.shift() ?? text("(no scripted reply)");
+      setTimeout(() => {
+        if (!res.destroyed) res.writeHead(next.status ?? 200, { "Content-Type": "application/json" }).end(JSON.stringify(next.body));
+      }, next.delayMs ?? 0);
+    });
+  });
+  await new Promise<void>((resolve) => aiServer.listen(0, "127.0.0.1", () => resolve()));
+  aiUrl = `http://127.0.0.1:${(aiServer.address() as AddressInfo).port}/v1`;
+
+  appServer = http.createServer((req, res) => handler(req, res));
+  await new Promise<void>((resolve) => appServer.listen(0, "127.0.0.1", () => resolve()));
+  base = `http://127.0.0.1:${(appServer.address() as AddressInfo).port}`;
+});
+beforeEach(() => {
+  replies = [];
+  aiRequests = [];
+  useApp();
+});
+afterAll(async () => {
+  await new Promise<void>((resolve) => appServer.close(() => resolve()));
+  await new Promise<void>((resolve) => aiServer.close(() => resolve()));
+  await pool.end();
+});
+
+// ---------- helpers ----------
+async function post(path: string, body: unknown, cookie?: string, headers: Record<string, string> = {}) {
+  const res = await fetch(base + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(cookie ? { Cookie: cookie } : {}), ...headers },
+    body: JSON.stringify(body),
+  });
+  return { res, body: (await res.json().catch(() => ({}))) as any };
+}
+
+/** Signs in on the chat page; returns the cookie to send back ("sh_chat=..."). */
+async function signIn(username: string): Promise<string> {
+  const { res, body } = await post("/chat/api/login", { username, password: PASSWORD });
+  expect(res.status, JSON.stringify(body)).toBe(200);
+  return res.headers.getSetCookie().find((c) => c.startsWith("sh_chat="))!.split(";")[0]!;
+}
+
+const ask = (cookie: string | undefined, question: string) =>
+  post("/chat/api/message", { messages: [{ role: "user", content: question }] }, cookie);
+
+/** The messages our server sent to the AI in its n-th call. */
+const sent = (n: number) => aiRequests[n]!.body.messages as any[];
+
+// ---------- tests ----------
+
+describe("chat page", () => {
+  it("serves the page and its script, allowing scripts only from our own address", async () => {
+    const page = await fetch(`${base}/chat`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(await page.text()).toContain('<script src="/chat/app.js"');
+
+    const script = await fetch(`${base}/chat/app.js`);
+    expect(script.status).toBe(200);
+    expect(script.headers.get("content-type")).toContain("javascript");
+  });
+
+  it("the page script is valid JavaScript", () => {
+    expect(() => new Function(CHAT_JS)).not.toThrow();
+    expect(CHAT_JS).toContain(String.raw`/^\s*\|.*\|\s*$/`); // backslashes kept (String.raw)
+  });
+
+  it("is off without an AI key (the plugin is unaffected)", async () => {
+    useApp({ ai: null });
+    const page = await fetch(`${base}/chat`);
+    expect(page.status).toBe(503);
+    expect(await page.text()).toContain("not set up");
+    expect((await ask(undefined, "hi")).res.status).toBe(503);
+  });
+});
+
+describe("chat sign-in", () => {
+  it("questions need a sign-in", async () => {
+    const r = await ask(undefined, "What is today's sale?");
+    expect(r.res.status).toBe(401);
+    expect(aiRequests).toHaveLength(0);
+  });
+
+  it("wrong password: refused, no cookie", async () => {
+    const { res, body } = await post("/chat/api/login", { username: USER_A, password: "wrong-password" });
+    expect(res.status).toBe(401);
+    expect(body.error).toBe("Incorrect username or password.");
+    expect(res.headers.getSetCookie()).toHaveLength(0);
+  });
+
+  it("signs in with an HttpOnly, SameSite=Strict cookie and remembers the user", async () => {
+    const { res, body } = await post("/chat/api/login", { username: USER_A, password: PASSWORD });
+    expect(body.user.businessName).toBe("Demo Account");
+    const cookie = res.headers.getSetCookie().find((c) => c.startsWith("sh_chat="))!;
+    expect(cookie).toContain("HttpOnly");
+    expect(cookie).toContain("SameSite=Strict");
+    expect(cookie).toContain("Path=/chat");
+
+    const me = await fetch(`${base}/chat/api/me`, { headers: { Cookie: cookie.split(";")[0]! } });
+    expect(((await me.json()) as any).user.businessName).toBe("Demo Account");
+  });
+
+  it("rejects a tampered cookie", async () => {
+    const cookie = await signIn(USER_A);
+    const me = await fetch(`${base}/chat/api/me`, { headers: { Cookie: `${cookie}x` } });
+    expect(me.status).toBe(401);
+  });
+
+  it("refuses requests sent from another website", async () => {
+    const r = await post("/chat/api/login", { username: USER_A, password: PASSWORD }, undefined, { Origin: "https://evil.example.com" });
+    expect(r.res.status).toBe(403);
+  });
+
+  it("sign-out clears the cookie", async () => {
+    const { res } = await post("/chat/api/logout", {}, await signIn(USER_A));
+    expect(res.headers.getSetCookie().find((c) => c.startsWith("sh_chat=;"))).toBeTruthy();
+  });
+});
+
+describe("answering with the AI", () => {
+  it("runs the tool the AI asks for, then returns the AI's answer", async () => {
+    replies = [
+      toolCall("call_1", "get_sales_summary", { from: "2025-10-01", to: "2026-08-31", group_by: "month" }, {
+        extra_content: { google: { thought_signature: "sig-abc" } },
+      }),
+      text("Your net sales were **PKR 1,000**."),
+    ];
+    const cookie = await signIn(USER_A);
+    const r = await ask(cookie, "How were my sales?");
+    expect(r.res.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.reply).toBe("Your net sales were **PKR 1,000**.");
+    expect(r.body.toolsUsed).toEqual(["get_sales_summary"]);
+
+    // First call: our key, the model, the 16 tools, and a briefing with the business and today's date.
+    const first = aiRequests[0]!;
+    expect(first.path).toBe("/v1/chat/completions");
+    expect(first.auth).toBe(`Bearer ${API_KEY}`);
+    expect(first.body.model).toBe("fake-model");
+    expect(first.body.tools).toHaveLength(16);
+    expect(sent(0)[0].role).toBe("system");
+    expect(sent(0)[0].content).toContain("Demo Account");
+    expect(sent(0)[0].content).toContain(todayLocal());
+    expect(sent(0).at(-1)).toEqual({ role: "user", content: "How were my sales?" });
+
+    // Second call: the AI's tool request replayed as received (signature kept), and the tool's result.
+    const replay = sent(1).find((m) => m.role === "assistant");
+    expect(replay.tool_calls[0].extra_content.google.thought_signature).toBe("sig-abc");
+    const result = sent(1).find((m) => m.role === "tool");
+    expect(result.tool_call_id).toBe("call_1");
+    const data = JSON.parse(result.content);
+    expect(data.totals.netAmount).toBeTypeOf("number");
+    expect(data.basis).toMatch(/sales invoices/);
+  });
+
+  it("describes the tools in a form every provider accepts", async () => {
+    replies = [text("Hello")];
+    await ask(await signIn(USER_A), "hi");
+    const tools = aiRequests[0]!.body.tools as any[];
+    const json = JSON.stringify(tools);
+    for (const key of ["$schema", "additionalProperties", "pattern"]) expect(json).not.toContain(`"${key}"`);
+    const byName = new Map(tools.map((t) => [t.function.name, t.function]));
+    expect(byName.get("get_business_profile").parameters).toBeUndefined();
+    expect(byName.get("get_sales_invoice").parameters.required).toEqual(["invoice_number"]);
+    expect(byName.get("get_sales_summary").parameters.properties.group_by.enum).toContain("day");
+  });
+
+  it("each user only gets their own business's data", async () => {
+    replies = [toolCall("c1", "get_business_profile", {}), text("You are ABC Traders.")];
+    const r = await ask(await signIn(USER_B), "Tell me about my business");
+    expect(r.res.status).toBe(200);
+    const result = sent(1).find((m) => m.role === "tool").content as string;
+    expect(result).toContain("ABC Traders");
+    expect(result).not.toContain("Demo Account");
+    expect(sent(0)[0].content).toContain("ABC Traders");
+  });
+
+  it("bad tool input goes back to the AI as an error it can fix", async () => {
+    replies = [
+      toolCall("c1", "get_sales_summary", { group_by: "year" }),
+      toolCall("c2", "no_such_tool", {}),
+      toolCall("c3", "get_profit_and_loss", { from: "2026-05-01", to: "2026-04-01" }),
+      text("Sorry, please give me a valid period."),
+    ];
+    const r = await ask(await signIn(USER_A), "Sales by year?");
+    expect(r.res.status).toBe(200);
+    const results = sent(3).filter((m) => m.role === "tool").map((m) => m.content as string);
+    expect(results[0]).toMatch(/^Error: invalid input/);
+    expect(results[1]).toMatch(/^Error: there is no tool named no_such_tool/);
+    expect(results[2]).toMatch(/^Error: .*after the end date/);
+  });
+
+  it("stops after too many rounds", async () => {
+    replies = Array.from({ length: 6 }, (_, i) => toolCall(`c${i}`, "get_business_profile", {}));
+    const r = await ask(await signIn(USER_A), "Loop forever");
+    expect(r.body.reply).toMatch(/too many steps/);
+    expect(aiRequests).toHaveLength(6);
+  });
+
+  it("explains when the free AI limit is reached", async () => {
+    replies = [{ status: 429, body: { error: { message: "quota exceeded" } } }];
+    const r = await ask(await signIn(USER_A), "What is today's sale?");
+    expect(r.res.status).toBe(429);
+    expect(r.body.error).toMatch(/free AI limit/);
+  });
+
+  it.each([
+    ["Groq/OpenAI style", { status: 401, body: { error: { message: "Invalid API Key", code: "invalid_api_key" } } }],
+    // What Gemini really answers to a wrong key (checked against the live API).
+    ["Gemini style", { status: 400, body: [{ error: { code: 400, message: "Please pass a valid API key", status: "INVALID_ARGUMENT" } }] }],
+  ])("explains when the AI key is wrong (%s)", async (_style, reply) => {
+    replies = [reply];
+    const r = await ask(await signIn(USER_A), "What is today's sale?");
+    expect(r.res.status).toBe(502);
+    expect(r.body.error).toContain("AI_API_KEY");
+  });
+
+  it("a request the AI refuses gives a general message", async () => {
+    replies = [{ status: 400, body: { error: { message: "Invalid argument" } } }];
+    const r = await ask(await signIn(USER_A), "What is today's sale?");
+    expect(r.res.status).toBe(502);
+    expect(r.body.error).toMatch(/could not answer/);
+  });
+
+  it("sends only recent turns, starting with a question", async () => {
+    replies = [text("ok")];
+    const turns = Array.from({ length: 25 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `line ${i}` }));
+    const r = await post("/chat/api/message", { messages: turns }, await signIn(USER_A));
+    expect(r.res.status).toBe(200);
+    const conversation = sent(0).slice(1); // after the briefing
+    expect(conversation.length).toBeLessThanOrEqual(20);
+    expect(conversation[0].role).toBe("user");
+    expect(conversation.at(-1)).toEqual({ role: "user", content: "line 24" });
+  });
+});
+
+describe("busy free AI models", () => {
+  beforeEach(() => useApp({ ai: fakeAi(["backup-model"]) }));
+
+  it("overloaded model: one retry, then the backup model", async () => {
+    replies = [busy(), busy(), text("Answer from the backup.")];
+    const r = await ask(await signIn(USER_A), "What is today's sale?");
+    expect(r.res.status).toBe(200);
+    expect(r.body.reply).toBe("Answer from the backup.");
+    expect(modelsCalled()).toEqual(["fake-model", "fake-model", "backup-model"]);
+  });
+
+  it("out of free quota: straight to the backup model (it has its own quota)", async () => {
+    replies = [{ status: 429, body: { error: { message: "quota" } } }, text("ok")];
+    expect((await ask(await signIn(USER_A), "hi")).res.status).toBe(200);
+    expect(modelsCalled()).toEqual(["fake-model", "backup-model"]);
+  });
+
+  it("stuck model: gives up after the time limit and asks the backup", async () => {
+    replies = [{ ...text("too late"), delayMs: 5_000 }, text("ok")];
+    const r = await ask(await signIn(USER_A), "hi");
+    expect(r.body.reply).toBe("ok");
+    expect(modelsCalled()).toEqual(["fake-model", "backup-model"]);
+  });
+
+  it("unknown model name: moves on to the backup", async () => {
+    replies = [{ status: 404, body: { error: { message: "model not found" } } }, text("ok")];
+    expect((await ask(await signIn(USER_A), "hi")).res.status).toBe(200);
+    expect(modelsCalled()).toEqual(["fake-model", "backup-model"]);
+  });
+
+  it("keeps using the backup for the rest of the question", async () => {
+    replies = [busy(), busy(), toolCall("c1", "get_business_profile", {}), text("ok")];
+    expect((await ask(await signIn(USER_A), "Tell me about my business")).res.status).toBe(200);
+    expect(modelsCalled()).toEqual(["fake-model", "fake-model", "backup-model", "backup-model"]);
+  });
+
+  it("all models busy: asks the user to try again in a minute", async () => {
+    replies = [busy(), busy(), busy(), busy()];
+    const r = await ask(await signIn(USER_A), "hi");
+    expect(r.res.status).toBe(503);
+    expect(r.body.error).toMatch(/very busy/);
+    expect(aiRequests).toHaveLength(4);
+  });
+
+  it("a wrong API key stops at once (no backup calls)", async () => {
+    replies = [{ status: 401, body: { error: { message: "Invalid API Key" } } }];
+    const r = await ask(await signIn(USER_A), "hi");
+    expect(r.body.error).toContain("AI_API_KEY");
+    expect(aiRequests).toHaveLength(1);
+  });
+});

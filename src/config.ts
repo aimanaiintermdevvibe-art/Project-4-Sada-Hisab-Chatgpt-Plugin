@@ -18,6 +18,48 @@ function isValidTimeZone(tz: string): boolean {
   }
 }
 
+/**
+ * AI companies the chat page (/chat) can use. All of them accept the OpenAI "Chat Completions" format,
+ * so only the address and the default model differ. gemini and groq have free tiers (checked December 2026).
+ */
+const AI_PROVIDER_NAMES = ["gemini", "groq", "deepseek", "openai", "custom"] as const;
+type AiProvider = (typeof AI_PROVIDER_NAMES)[number];
+const AI_PROVIDERS: Record<AiProvider, { baseUrl?: string; model?: string; fallbackModels?: string[]; reasoningEffort?: string }> = {
+  // Free tier: Google AI Studio key. Gemini 3+ always "thinks"; "low" keeps answers quick and saves quota.
+  // Flash-Lite first: tested 15 Dec 2026, the Lite models answered in 1-6 s while the bigger Flash models were
+  // often overloaded (503 "high demand") or stuck. Free limits are per model, so backups also help when one
+  // model's free quota runs out. For smarter (slower) answers set AI_MODEL=gemini-3.6-flash.
+  gemini: {
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    model: "gemini-3.5-flash-lite",
+    fallbackModels: ["gemini-3.1-flash-lite", "gemini-3.6-flash"],
+    reasoningEffort: "low",
+  },
+  // Free tier: Groq console key.
+  groq: { baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", fallbackModels: ["openai/gpt-oss-20b"] },
+  // Paid (low cost).
+  deepseek: { baseUrl: "https://api.deepseek.com", model: "deepseek-chat" },
+  // Paid: set AI_MODEL.
+  openai: { baseUrl: "https://api.openai.com/v1" },
+  // Any other OpenAI-compatible API (e.g. OpenRouter): set AI_BASE_URL and AI_MODEL.
+  custom: {},
+};
+
+/** The AI the chat page talks to (built from the AI_* settings). */
+export interface AiSettings {
+  provider: string;
+  /** e.g. https://generativelanguage.googleapis.com/v1beta/openai (no trailing slash) */
+  baseUrl: string;
+  model: string;
+  /** Tried in order when the model is busy, stuck, out of free quota or not found. */
+  fallbackModels: string[];
+  apiKey: string;
+  /** Sent as reasoning_effort when set. */
+  reasoningEffort?: string;
+  /** How long one AI call may take before the next model is tried (default 35 seconds). */
+  timeoutMs?: number;
+}
+
 const csv = (fallback: string) =>
   z
     .string()
@@ -74,6 +116,24 @@ const schema = z
     // When both are set, /mcp/<DEV_ACCESS_KEY> acts as DEV_USERNAME. Leave empty to disable.
     DEV_USERNAME: optional(z.string().min(1)),
     DEV_ACCESS_KEY: optional(z.string().min(24, "DEV_ACCESS_KEY must be at least 24 random characters")),
+
+    // ---------- Chat page /chat (our own chatbot, optional) ----------
+    // Which AI answers in the chat page. Not needed for the ChatGPT/Claude plugin.
+    AI_PROVIDER: z.enum(AI_PROVIDER_NAMES).default("gemini"),
+    // The AI company's API key. Empty = the chat page is off.
+    AI_API_KEY: optional(z.string().min(10, "AI_API_KEY looks too short")),
+    // A different model than the provider's default (e.g. gemini-4-hydrogen).
+    AI_MODEL: optional(z.string().min(1)),
+    // Backup models, comma-separated, tried when the main one is busy or out of quota. "none" = no backup.
+    AI_FALLBACK_MODELS: optional(z.string().min(1)),
+    // Only for AI_PROVIDER=custom (or to override the provider's address).
+    AI_BASE_URL: optional(z.url()),
+    // low | medium | high ... or "off" to not send it. Default: the provider's setting above.
+    AI_REASONING_EFFORT: optional(z.string().regex(/^[a-z]+$/, "use a word like low, medium, high or off")),
+    // How long a chat sign-in lasts.
+    CHAT_SESSION_HOURS: z.coerce.number().int().min(1).max(24 * 30).default(12),
+    // Questions per user per hour (keeps the free AI quota from running out).
+    CHAT_MESSAGES_PER_HOUR: z.coerce.number().int().min(1).max(1000).default(30),
   })
   .superRefine((c, ctx) => {
     const fail = (path: string, message: string) => ctx.addIssue({ code: "custom", path: [path], message });
@@ -83,6 +143,11 @@ const schema = z
     }
     if (c.LOGIN_MODE === "api" && !c.SAADA_LOGIN_API_URL) fail("SAADA_LOGIN_API_URL", "required when LOGIN_MODE=api");
     if (c.DEV_ACCESS_KEY && !c.DEV_USERNAME) fail("DEV_USERNAME", "required when DEV_ACCESS_KEY is set");
+    if (c.AI_API_KEY) {
+      const preset = AI_PROVIDERS[c.AI_PROVIDER];
+      if (!(c.AI_BASE_URL ?? preset.baseUrl)) fail("AI_BASE_URL", `required when AI_PROVIDER=${c.AI_PROVIDER}`);
+      if (!(c.AI_MODEL ?? preset.model)) fail("AI_MODEL", `required when AI_PROVIDER=${c.AI_PROVIDER}`);
+    }
   });
 
 const parsed = schema.safeParse(process.env);
@@ -95,9 +160,31 @@ const c = parsed.data;
 const publicBaseUrl = (c.PUBLIC_BASE_URL ?? c.RENDER_EXTERNAL_URL ?? `http://localhost:${c.PORT}`).replace(/\/+$/, "");
 const extraHosts = [new URL(publicBaseUrl).hostname, ...(c.RENDER_EXTERNAL_HOSTNAME ? [c.RENDER_EXTERNAL_HOSTNAME] : [])];
 
+const aiPreset = AI_PROVIDERS[c.AI_PROVIDER];
+const aiEffort = c.AI_REASONING_EFFORT === "off" ? undefined : (c.AI_REASONING_EFFORT ?? aiPreset.reasoningEffort);
+const aiModel = c.AI_MODEL ?? aiPreset.model!;
+const aiFallbacks =
+  c.AI_FALLBACK_MODELS === undefined
+    ? (aiPreset.fallbackModels ?? [])
+    : c.AI_FALLBACK_MODELS.trim().toLowerCase() === "none"
+      ? []
+      : c.AI_FALLBACK_MODELS.split(",").map((m) => m.trim()).filter(Boolean);
+const ai: AiSettings | undefined = c.AI_API_KEY
+  ? {
+      provider: c.AI_PROVIDER,
+      baseUrl: (c.AI_BASE_URL ?? aiPreset.baseUrl!).replace(/\/+$/, ""),
+      model: aiModel,
+      fallbackModels: [...new Set(aiFallbacks)].filter((m) => m !== aiModel),
+      apiKey: c.AI_API_KEY,
+      ...(aiEffort ? { reasoningEffort: aiEffort } : {}),
+    }
+  : undefined;
+
 export const config = {
   ...c,
   /** e.g. https://saada-hisaab-mcp.onrender.com (no trailing slash). */
   PUBLIC_BASE_URL: publicBaseUrl,
   ALLOWED_HOSTS: [...new Set([...c.ALLOWED_HOSTS, ...extraHosts])],
+  /** The chat page's AI, or undefined when AI_API_KEY is not set (chat page off). */
+  AI: ai,
 };

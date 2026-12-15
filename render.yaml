@@ -44,3 +44,8 @@ services:
         value: admin
       - key: DEV_ACCESS_KEY
         generateValue: true
+      # Chat page /chat (our own chatbot). gemini has a free tier. Leave AI_API_KEY empty to keep the page off.
+      - key: AI_PROVIDER
+        value: gemini
+      - key: AI_API_KEY
+        sync: false

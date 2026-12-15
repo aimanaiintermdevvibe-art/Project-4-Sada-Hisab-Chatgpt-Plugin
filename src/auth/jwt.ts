@@ -7,7 +7,7 @@ import { config } from "../config.js";
  * stored: the server can restart or sleep (Render free plan) without breaking ChatGPT's connection.
  * The `typ` claim keeps the kinds apart, e.g. a refresh token is never accepted as an access token.
  */
-export type TokenType = "client" | "authreq" | "code" | "access" | "refresh";
+export type TokenType = "client" | "authreq" | "code" | "access" | "refresh" | "chat";
 
 const key = new TextEncoder().encode(config.OAUTH_SECRET);
 

@@ -30,7 +30,7 @@ Requires PostgreSQL 17 and Node 22+.
 copy .env.example .env          # then fill in the passwords, OAUTH_SECRET and DEV_LOGIN_PASSWORD
 npm install
 npm run db:setup -- -BackupPath C:\path\to\sh_db.backup   # creates the DB, restores it, creates the read-only login
-npm test                         # 69 tests against the restored database (incl. the full OAuth flow)
+npm test                         # 88 tests against the restored database (incl. the full OAuth flow and the chat page)
 npm run dev                      # http://localhost:3000, MCP endpoint /mcp (sign-in required)
 ```
 
@@ -77,6 +77,31 @@ Redirect targets are limited to `OAUTH_REDIRECT_HOSTS` (default: chatgpt.com, cl
 - **Inside ChatGPT (developer mode):** use the deployed server (below). In ChatGPT settings, turn on
   **Developer mode**, create an app with URL `https://<service>.onrender.com/mcp` and authentication **OAuth**.
   ChatGPT registers itself; click Connect and sign in with a Saada Hisaab account.
+
+## Chat page (our own chatbot)
+
+Besides the ChatGPT / Claude plugin, the server has its own chat page at `/chat`, for users without a
+ChatGPT or Claude account. Users sign in with their Saada Hisaab username and password (the same login API),
+then ask in plain words: "What is today's sale?", "What is my net profit this year?", "Who owes me money?".
+
+- **The AI is chosen in settings** (`AI_PROVIDER`, `AI_API_KEY`, optional `AI_MODEL`). Every supported provider
+  speaks the OpenAI Chat Completions format, so no code changes are needed to switch:
+  `gemini` (default, free tier, key from Google AI Studio), `groq` (free tier), `deepseek`, `openai`, or
+  `custom` (any OpenAI-compatible API, e.g. OpenRouter, with `AI_BASE_URL`).
+- **Same tools, same safety:** the AI can only ask the server to run the 16 read-only tools; they run with the
+  same code as the plugin (`runReadTool`), locked to the signed-in user's business. The business comes from the
+  sign-in, never from the AI.
+- **Busy free models:** a model that is overloaded is tried once more, then the backup models
+  (`AI_FALLBACK_MODELS`) are used; a stuck model is given up after 35 seconds. Free limits are per model, so
+  backups also help when one model's daily quota is used up. Gemini default: `gemini-3.5-flash-lite`, then
+  `gemini-3.1-flash-lite`, then `gemini-3.6-flash`.
+- **Free quota protection:** `CHAT_MESSAGES_PER_HOUR` per user (default 30), at most 6 AI rounds per question.
+- **Privacy:** questions and the figures the tools return are sent to the chosen AI provider. Free tiers may use
+  them to improve the provider's products (Gemini's free tier says so); a paid tier avoids that.
+- Without `AI_API_KEY` the page says it is not set up; the plugin is not affected.
+
+Code: [src/chat/](src/chat/) (`routes.ts` sign-in and API, `agent.ts` the AI loop, `ai-client.ts` the provider call,
+`page.ts` the page). Tests use a fake AI ([tests/chat.test.ts](tests/chat.test.ts)), so they need no key.
 
 ## Deploy (demo): Supabase + Render
 
@@ -125,8 +150,10 @@ Sales tools count **invoices**; accounting reports use **journal entries**. They
 ```
 db/setup-db.ps1            create DB, restore backup, create read-only login
 db/sql/readonly-role.sql   read-only login and its permissions
-src/index.ts               HTTP server (Express), access-key check, one MCP server per request
+src/index.ts               starts the HTTP server
+src/app.ts                 Express app: every endpoint and check, one MCP server per request, dev shortcut
 src/server.ts              MCP server: instructions for ChatGPT + tool registration
+src/chat/                  our own chat page /chat: sign-in, AI provider call, tool loop
 src/auth/caller.ts         who is calling -> tenant
 src/db/                    pool, tenant guard (withTenant), time-zone helpers
 src/tools/                 the tools, grouped by area
