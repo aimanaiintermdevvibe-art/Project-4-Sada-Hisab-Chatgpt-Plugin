@@ -6,6 +6,13 @@ import { pool } from "./db/pool.js";
 async function main(): Promise<void> {
   // Fail fast if the database is not reachable.
   await pool.query("SELECT 1");
+  // The login should be the read-only one (db/sql/readonly-role.sql). Queries run read-only anyway; this is a reminder.
+  const { rows } = await pool.query<{ default_transaction_read_only: string }>("SHOW default_transaction_read_only");
+  if (rows[0]?.default_transaction_read_only !== "on") {
+    console.error(
+      `WARNING: the database login "${config.DB_READONLY_USER}" is not read-only. Use the sh_mcp_readonly login (db/sql/readonly-role.sql).`,
+    );
+  }
 
   if (config.LOGIN_MODE === "dev") {
     console.error("WARNING: LOGIN_MODE=dev: any Saada Hisaab username + DEV_LOGIN_PASSWORD signs in. Dummy data only.");
@@ -40,7 +47,12 @@ async function main(): Promise<void> {
           : "off (set AI_API_KEY to turn it on)"
       }`,
     );
-    console.error(`  Database: ${config.PG_HOST}/${config.DB_NAME} (ssl: ${config.PG_SSL})`);
+    console.error(
+      `  Chat API for the POS server: ${config.AI_SERVICE_SECRET ? `on, POST ${config.PUBLIC_BASE_URL}/chat/api/message with a Bearer token (kid v1)` : "tokens refused (set AI_SERVICE_SECRET)"}`,
+    );
+    console.error(
+      `  Database: ${config.PG_HOST}/${config.DB_NAME} (ssl: ${config.PG_SSL})${config.DATABASE_URL ? " from DATABASE_URL" : ""}`,
+    );
     console.error(`  Allowed hosts: ${config.ALLOWED_HOSTS.join(", ")}`);
   });
 

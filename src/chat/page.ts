@@ -49,6 +49,12 @@ const STYLE = `
   .msg.error { align-self:center; background:var(--error-bg); color:var(--error); font-size:.9rem; }
   .used { margin-top:8px; font-size:.78rem; color:var(--muted); }
   .typing { align-self:flex-start; color:var(--muted); font-size:.9rem; }
+  .msg.live { min-width:180px; }
+  .working { color:var(--muted); font-size:.9rem; }
+  @media (prefers-reduced-motion: no-preference) {
+    .working { animation:pulse 1.4s ease-in-out infinite; }
+    @keyframes pulse { 0%, 100% { opacity:.45; } 50% { opacity:1; } }
+  }
   .chips { display:flex; flex-wrap:wrap; gap:8px; }
   .chip { background:var(--chip); color:var(--text); font-weight:500; padding:6px 12px; border-radius:999px; font-size:.9rem; text-align:left; }
   .bottom { border-top:1px solid var(--line); }
@@ -163,7 +169,7 @@ export const CHAT_JS = String.raw`(() => {
     if (role === "assistant") {
       // Tables, figure cards and charts (format.js). Everything in the answer is escaped there.
       div.innerHTML = fmt.render(text);
-      if (div.querySelector(".chart, .kpis, table")) div.classList.add("wide");
+      if (div.querySelector(".chart, .kpis, table")) div.classList.add("has-visuals");
     } else div.textContent = text;
     if (tools && tools.length) {
       const used = document.createElement("div");
@@ -234,6 +240,115 @@ export const CHAT_JS = String.raw`(() => {
     q.style.height = Math.min(q.scrollHeight, 160) + "px";
   }
 
+  // ---------- The answer as it is being written (streaming) ----------
+  // A half-written kpi/chart/suggest block would show as raw text: show "Preparing chart..." until it is complete.
+  function hideOpenBlock(text) {
+    const lines = text.split("\n");
+    let open = -1;
+    lines.forEach((l, i) => {
+      if (/^\s*\x60{3,}/.test(l)) open = open === -1 ? i : -1;
+    });
+    if (open === -1) return text;
+    const lang = ((/\x60{3,}\s*([\w-]*)/.exec(lines[open]) || [])[1] || "").toLowerCase();
+    const what = { chart: "chart", kpi: "figures", suggest: "suggestions" }[lang] || "answer";
+    return lines.slice(0, open).join("\n") + "\n\n*Preparing " + what + "…*";
+  }
+  // The bubble that fills in while the answer streams. Re-drawn at most once per screen frame.
+  function liveBubble() {
+    const div = document.createElement("div");
+    div.className = "msg assistant live";
+    const body = document.createElement("div");
+    const status = document.createElement("div");
+    status.className = "working";
+    status.textContent = "Checking your data…";
+    div.appendChild(body);
+    div.appendChild(status);
+    box.appendChild(div);
+    scrollDown();
+    let text = "";
+    let queued = false;
+    const paint = () => {
+      queued = false;
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      body.innerHTML = fmt.render(hideOpenBlock(text));
+      if (body.querySelector(".chart, .kpis, table")) div.classList.add("has-visuals");
+      fmt.attach(body);
+      status.hidden = text.trim() !== "";
+      if (atBottom) scrollDown();
+    };
+    const later = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(paint);
+    };
+    return {
+      div: div,
+      delta: (piece) => { text += piece; later(); },
+      reset: () => { text = ""; later(); },
+      status: (tool) => { status.textContent = "Checking " + label(tool) + "…"; status.hidden = false; },
+    };
+  }
+  // Sends the question and reads the answer as it is written (Server-Sent Events over the response).
+  async function streamAnswer(messages, live) {
+    let res;
+    try {
+      res = await fetch("/chat/api/message", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({ messages: messages }),
+      });
+    } catch (e) {
+      return { ok: false, status: 0, error: "Could not reach the server. Check your internet connection and try again." };
+    }
+    // Sign-in, limit and input problems come back as a normal JSON reply.
+    if ((res.headers.get("content-type") || "").indexOf("text/event-stream") === -1 || !res.body) {
+      const data = await res.json().catch(() => ({}));
+      return res.ok && typeof data.reply === "string"
+        ? { ok: true, reply: data.reply, toolsUsed: data.toolsUsed || [] }
+        : { ok: false, status: res.status, error: data.error };
+    }
+    let result = null;
+    const handle = (block) => {
+      let event = "message";
+      let data = "";
+      block.split("\n").forEach((line) => {
+        if (line.indexOf("event:") === 0) event = line.slice(6).trim();
+        else if (line.indexOf("data:") === 0) data += line.slice(5).trim();
+      });
+      if (!data) return; // a ": ping" keep-alive line
+      let p;
+      try {
+        p = JSON.parse(data);
+      } catch (e) {
+        return;
+      }
+      if (event === "delta") live.delta(String(p.text || ""));
+      else if (event === "reset") live.reset();
+      else if (event === "status") live.status(String(p.tool || ""));
+      else if (event === "done") result = { ok: true, reply: String(p.reply || ""), toolsUsed: p.toolsUsed || [] };
+      else if (event === "error") result = { ok: false, status: p.status || 500, error: p.error };
+    };
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) break;
+        buffer += decoder.decode(part.value, { stream: true }).replace(/\r/g, "");
+        let end;
+        while ((end = buffer.indexOf("\n\n")) >= 0) {
+          handle(buffer.slice(0, end));
+          buffer = buffer.slice(end + 2);
+        }
+      }
+    } catch (e) {}
+    if (buffer.trim()) handle(buffer);
+    return result || { ok: false, status: 0, error: "The answer was cut off. Please try again." };
+  }
+
   // ---------- Asking a question ----------
   async function ask(text) {
     text = String(text || "").trim();
@@ -247,19 +362,19 @@ export const CHAT_JS = String.raw`(() => {
     grow();
     addMessage("user", text);
     history.push({ role: "user", content: text });
-    const typing = addNote("typing", "Checking your data… this can take up to a minute.");
-    const r = await api("message", { messages: history.slice(-20) });
-    typing.remove();
-    if (r.ok && typeof r.data.reply === "string") {
-      history.push({ role: "assistant", content: r.data.reply });
+    const live = liveBubble();
+    const r = await streamAnswer(history.slice(-20), live);
+    live.div.remove();
+    if (r.ok) {
+      history.push({ role: "assistant", content: r.reply });
       saveHistory();
-      addMessage("assistant", r.data.reply, r.data.toolsUsed);
+      addMessage("assistant", r.reply, r.toolsUsed); // the finished answer, drawn once more in full
     } else if (r.status === 401) {
       history.pop();
       showLogin("Your sign-in has ended. Please sign in again.");
     } else {
       history.pop();
-      addNote("msg error", r.data.error || "Something went wrong. Please try again.");
+      addNote("msg error", r.error || "Something went wrong. Please try again.");
       q.value = text;
       grow();
     }

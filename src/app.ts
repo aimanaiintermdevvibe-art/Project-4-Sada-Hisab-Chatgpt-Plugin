@@ -35,6 +35,8 @@ import { createLoginVerifier, type LoginVerifier } from "./auth/login.js";
 import { SaadaOAuthProvider } from "./auth/oauth-provider.js";
 // The ticket type "read"
 import { SCOPE_READ, SUPPORTED_SCOPES } from "./auth/scopes.js";
+// Checks the token the Saada Hisaab POS server sends with every chat message
+import { SERVICE_TOKEN, ServiceTokenVerifier } from "./auth/service-token.js";
 // Our own chat page (src/chat/): sign-in, the page, and questions answered by an AI
 import { chatRouter } from "./chat/routes.js";
 // Settings from .env
@@ -50,6 +52,8 @@ export interface AppOptions {
   loginVerifier?: LoginVerifier;
   /** The chat page's AI. Defaults to the AI_* settings; null turns the chat page off; tests pass a fake one. */
   ai?: AiSettings | null;
+  /** The secret the POS server signs chat tokens with. Defaults to AI_SERVICE_SECRET; tests pass their own. */
+  aiServiceSecret?: string | null;
 }
 
 // The front desk's diary: writes one line into the server logs (Render: Logs tab)
@@ -214,6 +218,10 @@ export function createApp(options: AppOptions = {}) {
       loginVerifier,
       sessionHours: config.CHAT_SESSION_HOURS,
       messagesPerHour: config.CHAT_MESSAGES_PER_HOUR,
+      // The POS server's chat token: checked on every chat message that carries one (kid "v1" = AI_SERVICE_SECRET)
+      serviceTokens: new ServiceTokenVerifier({
+        [SERVICE_TOKEN.currentKid]: options.aiServiceSecret === undefined ? config.AI_SERVICE_SECRET : (options.aiServiceSecret ?? undefined),
+      }),
     }),
   );
 

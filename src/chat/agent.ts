@@ -16,7 +16,7 @@ import { withTenant } from "../db/tenant.js";
 import { localDate, todayLocal } from "../db/time.js";
 import { ALL_TOOLS, INSTRUCTIONS } from "../server.js";
 import { runReadTool } from "../tools/framework.js";
-import { chatCompletion, type ChatMessage, type ToolCall, type ToolDefinition } from "./ai-client.js";
+import { AiError, chatCompletion, type ChatMessage, type ToolCall, type ToolDefinition } from "./ai-client.js";
 
 /** Most AI calls for one question (each tool round is one call). Keeps free quota safe from loops. */
 const MAX_ROUNDS = 6;
@@ -193,7 +193,19 @@ function replayable(message: ChatMessage, calls: ToolCall[]): ChatMessage {
 
 // ---------- One question, start to finish ----------
 
-export async function answer(settings: AiSettings, caller: Caller, turns: ChatTurn[]): Promise<ChatAnswer> {
+/** For a streamed answer: what to do as the answer is being written. All optional. */
+export interface AnswerEvents {
+  /** A piece of the answer text, as the AI writes it. */
+  onText?: (piece: string) => void;
+  /** Forget the text passed on so far (it was not the answer: the AI went on to ask for data, or a model failed). */
+  onRestart?: () => void;
+  /** A tool is about to run, e.g. "get_sales_summary" (to show "Checking sales summary..."). */
+  onTool?: (name: string) => void;
+  /** Stops the work (the customer closed the page), so no free quota is wasted. */
+  signal?: AbortSignal;
+}
+
+export async function answer(settings: AiSettings, caller: Caller, turns: ChatTurn[], events: AnswerEvents = {}): Promise<ChatAnswer> {
   // For this one question: once a model has answered, keep using it (its thought signatures are in the conversation).
   let ai = settings;
   const messages: ChatMessage[] = [
@@ -204,7 +216,19 @@ export async function answer(settings: AiSettings, caller: Caller, turns: ChatTu
   const toolsUsed: string[] = [];
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    const { message: reply, model } = await chatCompletion(ai, messages, TOOL_DEFINITIONS);
+    if (events.signal?.aborted) throw new AiError("cancelled by the customer", "cancelled");
+    let shown = false; // has text from this round been passed on?
+    const { message: reply, model } = await chatCompletion(ai, messages, TOOL_DEFINITIONS, {
+      signal: events.signal,
+      onText: (piece) => {
+        shown = true;
+        events.onText?.(piece);
+      },
+      onRestart: () => {
+        if (shown) events.onRestart?.();
+        shown = false;
+      },
+    });
     if (model !== ai.model) {
       const others = [settings.model, ...settings.fallbackModels].filter((m) => m !== model);
       ai = { ...settings, model, fallbackModels: others };
@@ -221,6 +245,9 @@ export async function answer(settings: AiSettings, caller: Caller, turns: ChatTu
       };
     }
 
+    // Words written before asking for data ("Let me check...") are not the answer: clear them.
+    if (shown) events.onRestart?.();
+
     // Some providers leave out ids; the tool's answer must point at its request.
     calls.forEach((call, i) => {
       if (!call.id) call.id = `call_${round}_${i}`;
@@ -228,6 +255,7 @@ export async function answer(settings: AiSettings, caller: Caller, turns: ChatTu
     messages.push(replayable(reply, calls));
     for (const call of calls) {
       toolsUsed.push(call.function?.name);
+      events.onTool?.(call.function?.name);
       messages.push({ role: "tool", tool_call_id: call.id, content: await runTool(caller, call) });
     }
   }

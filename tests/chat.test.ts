@@ -16,7 +16,21 @@ const PASSWORD = "test-password-123";
 const API_KEY = "test-ai-key-123456";
 
 // ---------- the fake AI ----------
-type FakeReply = { status?: number; body: unknown; delayMs?: number };
+/** A scripted reply. A 200 is streamed (like Gemini) unless json is set; sse = exact stream chunks to send. */
+type FakeReply = { status?: number; body: unknown; delayMs?: number; json?: boolean; sse?: string };
+
+const sseOf = (chunks: unknown[]) => chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
+/** A scripted answer as a provider streams it: tool calls (with an index) first, then the text in small pieces. */
+function toSse(body: any): string {
+  const msg = body?.choices?.[0]?.message ?? {};
+  const first: Record<string, unknown> = { role: "assistant" };
+  if (msg.extra_content) first.extra_content = msg.extra_content;
+  if (msg.tool_calls) first.tool_calls = msg.tool_calls.map((c: object, index: number) => ({ index, ...c }));
+  const chunks: unknown[] = [{ choices: [{ delta: first }] }];
+  const content = typeof msg.content === "string" ? msg.content : "";
+  for (let i = 0; i < content.length; i += 8) chunks.push({ choices: [{ delta: { content: content.slice(i, i + 8) } }] });
+  return sseOf(chunks);
+}
 let aiServer: http.Server;
 let aiUrl = "";
 let replies: FakeReply[] = [];
@@ -56,8 +70,13 @@ beforeAll(async () => {
     req.on("data", (c) => (raw += c)).on("end", () => {
       aiRequests.push({ path: req.url, auth: req.headers.authorization, body: JSON.parse(raw || "{}") });
       const next = replies.shift() ?? text("(no scripted reply)");
+      const streamed = Boolean(JSON.parse(raw || "{}").stream);
       setTimeout(() => {
-        if (!res.destroyed) res.writeHead(next.status ?? 200, { "Content-Type": "application/json" }).end(JSON.stringify(next.body));
+        if (res.destroyed) return;
+        const status = next.status ?? 200;
+        if (status === 200 && streamed && !next.json) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" }).end(next.sse ?? toSse(next.body));
+        } else res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(next.body));
       }, next.delayMs ?? 0);
     });
   });
@@ -101,6 +120,26 @@ const ask = (cookie: string | undefined, question: string) =>
 
 /** The messages our server sent to the AI in its n-th call. */
 const sent = (n: number) => aiRequests[n]!.body.messages as any[];
+
+/** Asks on the streaming API (as the chat page does) and collects the events in order. */
+async function askStream(cookie: string | undefined, question: string, signal?: AbortSignal) {
+  const res = await fetch(`${base}/chat/api/message`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...(cookie ? { Cookie: cookie } : {}) },
+    body: JSON.stringify({ messages: [{ role: "user", content: question }] }),
+    signal,
+  });
+  const raw = await res.text();
+  const events = raw
+    .split("\n\n")
+    .filter((block) => block.startsWith("event: "))
+    .map((block) => {
+      const [event, data] = block.split("\n");
+      return { event: event!.slice(7), data: JSON.parse(data!.slice(6)) };
+    });
+  const deltas = events.filter((e) => e.event === "delta").map((e) => e.data.text as string);
+  return { res, events, names: events.map((e) => e.event), deltas, done: events.find((e) => e.event === "done")?.data };
+}
 
 // ---------- tests ----------
 
@@ -343,6 +382,97 @@ describe("busy free AI models", () => {
     replies = [{ status: 401, body: { error: { message: "Invalid API Key" } } }];
     const r = await ask(await signIn(USER_A), "hi");
     expect(r.body.error).toContain("AI_API_KEY");
+    expect(aiRequests).toHaveLength(1);
+  });
+});
+
+describe("streaming answers (what the chat page uses)", () => {
+  it("streams: which tool is running, the words as they come, then the whole answer", async () => {
+    replies = [
+      toolCall("c1", "get_sales_summary", { from: "2025-10-01", to: "2026-08-31", group_by: "month" }),
+      text("Your net sales were **PKR 1,000** this year."),
+    ];
+    const r = await askStream(await signIn(USER_A), "How were my sales?");
+    expect(r.res.headers.get("content-type")).toContain("text/event-stream");
+    expect(r.events[0]).toEqual({ event: "status", data: { tool: "get_sales_summary" } });
+    expect(r.deltas.length).toBeGreaterThan(1); // in pieces, not all at once
+    expect(r.deltas.join("")).toBe("Your net sales were **PKR 1,000** this year.");
+    expect(r.names.at(-1)).toBe("done");
+    expect(r.done).toEqual({ reply: "Your net sales were **PKR 1,000** this year.", toolsUsed: ["get_sales_summary"] });
+    expect(aiRequests[0]!.body.stream).toBe(true);
+  });
+
+  it("words written before asking for data are cleared (reset)", async () => {
+    const ask1 = toolCall("c1", "get_business_profile", {}) as { body: any };
+    ask1.body.choices[0].message.content = "Let me check.";
+    replies = [ask1, text("ok")];
+    const r = await askStream(await signIn(USER_A), "Tell me about my business");
+    const reset = r.names.indexOf("reset");
+    expect(r.events.slice(0, reset).map((e) => e.data.text).join("")).toBe("Let me check."); // shown, then cleared
+    expect(r.names.slice(reset)).toEqual(["reset", "status", "delta", "done"]);
+    expect(r.done.reply).toBe("ok");
+  });
+
+  it("tool requests sent in pieces are put back together (and Gemini's signature kept)", async () => {
+    replies = [
+      {
+        body: null,
+        sse: sseOf([
+          { choices: [{ delta: { role: "assistant", tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "get_sales_summary", arguments: "" }, extra_content: { google: { thought_signature: "sig-1" } } }] } }] },
+          { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"group_by":' } }] } }] },
+          { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"month"}' } }] } }] },
+        ]),
+      },
+      text("ok"),
+    ];
+    const r = await askStream(await signIn(USER_A), "Sales by month?");
+    expect(r.done.reply).toBe("ok");
+    const replay = sent(1).find((m) => m.role === "assistant");
+    expect(replay.tool_calls[0].function).toEqual({ name: "get_sales_summary", arguments: '{"group_by":"month"}' });
+    expect(replay.tool_calls[0].extra_content.google.thought_signature).toBe("sig-1");
+    expect(replay.tool_calls[0].index).toBeUndefined();
+    expect(JSON.parse(sent(1).find((m) => m.role === "tool").content).groupBy).toBe("month");
+  });
+
+  it("a provider that ignores streaming still works", async () => {
+    replies = [{ ...text("A plain answer."), json: true }];
+    const r = await askStream(await signIn(USER_A), "hi");
+    expect(r.deltas.join("")).toBe("A plain answer.");
+    expect(r.done.reply).toBe("A plain answer.");
+  });
+
+  it("an AI problem arrives as an error event", async () => {
+    replies = [{ status: 429, body: { error: { message: "quota" } } }];
+    const r = await askStream(await signIn(USER_A), "hi");
+    expect(r.names).toEqual(["error"]);
+    expect(r.events[0]!.data.status).toBe(429);
+    expect(r.events[0]!.data.error).toMatch(/free AI limit/);
+  });
+
+  it("sign-in problems stay a plain JSON reply", async () => {
+    const r = await askStream(undefined, "hi");
+    expect(r.res.status).toBe(401);
+    expect(r.res.headers.get("content-type")).toContain("application/json");
+  });
+
+  it("a model that breaks off mid-answer: its text is cleared and the backup answers", async () => {
+    useApp({ ai: fakeAi(["backup-model"]) });
+    const broken = { body: null, sse: sseOf([{ choices: [{ delta: { content: "Half an ans" } }] }, { error: { code: 503, message: "overloaded" } }]) };
+    replies = [broken, broken, text("The full answer.")];
+    const r = await askStream(await signIn(USER_A), "hi");
+    expect(r.names.filter((n) => n === "reset")).toHaveLength(2);
+    expect(r.done.reply).toBe("The full answer.");
+    expect(modelsCalled()).toEqual(["fake-model", "fake-model", "backup-model"]);
+  });
+
+  it("closing the page stops the AI work (no retries, no backup calls)", async () => {
+    useApp({ ai: fakeAi(["backup-model"]) });
+    replies = [{ ...text("too late"), delayMs: 1_500 }];
+    const cookie = await signIn(USER_A);
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 300);
+    await expect(askStream(cookie, "hi", stop.signal)).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
     expect(aiRequests).toHaveLength(1);
   });
 });

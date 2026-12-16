@@ -27,15 +27,43 @@ ChatGPT ──HTTPS / MCP──▶ this server (Node + TypeScript) ──read-on
 Requires PostgreSQL 17 and Node 22+.
 
 ```powershell
-copy .env.example .env          # then fill in the passwords, OAUTH_SECRET and DEV_LOGIN_PASSWORD
+copy .env.example .env          # then fill in the empty values (see Settings below)
 npm install
-npm run db:setup -- -BackupPath C:\path\to\sh_db.backup   # creates the DB, restores it, creates the read-only login
-npm test                         # 115 tests against the restored database (incl. the full OAuth flow and the chat page)
+npm run db:setup -- -BackupPath C:\path\to\sh_db.backup   # only for a NEW database (see below)
+npm test                         # 152 tests against the restored database (incl. the full OAuth flow and the chat page)
 npm run dev                      # http://localhost:3000, MCP endpoint /mcp (sign-in required)
 ```
 
-`db:setup` never overwrites an existing database. To re-apply only the read-only login's permissions:
-`npm run db:setup -- -RolesOnly`.
+**Creating a new database (`db:setup`):** the setup script creates the database, restores the backup and creates the
+read-only login `sh_mcp_readonly`. It needs the database **admin** login, which the server never uses: add
+`PG_ADMIN_USER=postgres` and `PG_ADMIN_PASSWORD=<admin password>` to `.env` for this step only (not on Render or OCI).
+If the database already exists, skip this step. `db:setup` never overwrites an existing database. To re-apply only the
+read-only login's permissions: `npm run db:setup -- -RolesOnly`.
+
+### Settings
+
+`.env` locally; environment variables on Render or OCI. Empty = not set.
+
+| Setting | What it is |
+|---|---|
+| `DATABASE_URL` | One connection string for the database (the read-only login), e.g. `postgresql://sh_mcp_readonly:<password>@<host>:5432/<database>?sslmode=require`. When set, it replaces the five settings below. %-encode special characters in the password (`@` = `%40`). |
+| `PG_HOST`, `PG_PORT`, `DB_NAME` | Where the database is (also read by `db:setup`). |
+| `DB_READONLY_USER`, `DB_READONLY_PASSWORD` | The read-only login (`sh_mcp_readonly`; on Supabase's pooler `sh_mcp_readonly.<project-ref>`). The server warns at startup if the login can write. |
+| `PG_SSL` | `disable` (local), `require` (Supabase, cloud) or `verify` (with `PG_SSL_CA_FILE`). |
+| `AI_SERVICE_URL` | Public address of this service, e.g. `https://demoai.sadahisab.com/` (the OAuth issuer and an allowed host). Empty on your PC; on Render the Render address is used. |
+| `AI_SERVICE_SECRET` | Shared with the POS server; signs its chat tokens (HS256, kid `v1`). At least 32 characters. Empty = POS tokens refused. |
+| `PORT`, `HOST` | Where the server listens. `HOST=127.0.0.1` = this PC only; use `0.0.0.0` on a server such as OCI (Render does this itself). |
+| `AI_PROVIDER`, `AI_API_KEY` | The AI that answers: `gemini` (free tier, key from Google AI Studio), `groq`, `deepseek`, `openai` or `custom`. Empty key = chat off. |
+| `OAUTH_SECRET` | Signs sign-in tokens for the ChatGPT / Claude plugin and the chat page (32+ random characters). Changing it signs everyone out. |
+| `LOGIN_MODE`, `SAADA_LOGIN_API_URL` | `api` = passwords checked by the Saada Hisaab login API; `dev` = any username + `DEV_LOGIN_PASSWORD` (dummy data only). |
+| `LOGIN_MATCH_BY` | `username` (demo: the login API uses another copy of the database) or `id` (same database as the login API). |
+| `DEV_USERNAME`, `DEV_ACCESS_KEY` | Testing back door: `/mcp/<DEV_ACCESS_KEY>` acts as `DEV_USERNAME` without sign-in. Keep both empty on public servers. |
+
+Optional, with defaults: `TRUST_PROXY` (`0`; `1` behind one load balancer, e.g. on OCI), `ALLOWED_HOSTS`
+(`localhost,127.0.0.1`), `AI_MODEL` and `AI_FALLBACK_MODELS` (gemini: `gemini-3.5-flash-lite`, then
+`gemini-3.1-flash-lite,gemini-3.6-flash`; `none` = no backup), `AI_BASE_URL` (only for `custom`),
+`AI_REASONING_EFFORT`, `CHAT_MESSAGES_PER_HOUR` (`30`), `CHAT_SESSION_HOURS` (`12`), `BUSINESS_TIMEZONE`
+(`Asia/Karachi`), `CURRENCY` (`PKR`).
 
 Random values for `DB_READONLY_PASSWORD`, `OAUTH_SECRET`, `DEV_ACCESS_KEY`:
 `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`
@@ -98,12 +126,36 @@ then ask in plain words: "What is today's sale?", "What is my net profit this ye
 - **Free quota protection:** `CHAT_MESSAGES_PER_HOUR` per user (default 30), at most 6 AI rounds per question.
 - **Privacy:** questions and the figures the tools return are sent to the chosen AI provider. Free tiers may use
   them to improve the provider's products (Gemini's free tier says so); a paid tier avoids that.
+- **Streaming:** the answer appears word by word as the AI writes it, with "Checking sales summary..." while a tool
+  runs. `POST /chat/api/message` with `Accept: text/event-stream` answers with Server-Sent Events (`status`, `delta`,
+  `reset`, `done`, `error`); without that header it returns one JSON reply `{ reply, toolsUsed }`. Closing the page
+  stops the AI call.
 - **Formatted answers:** the AI adds headline figure cards, Markdown tables (numbers right-aligned, bold Total row),
   charts (line for trends, bar for comparisons, a share bar for parts of a whole) and follow-up question buttons
   when they help. The page draws them itself ([src/chat/format.ts](src/chat/format.ts), no outside library):
   every chart has hover/keyboard details and a "Show data" table, works in dark mode, and everything the AI
   writes is escaped, so an answer cannot inject HTML.
 - Without `AI_API_KEY` the page says it is not set up; the plugin is not affected.
+
+### Chat API for the Saada Hisaab POS server
+
+The POS server calls the same endpoint for its users: `POST {AI_SERVICE_URL}/chat/api/message` with
+`{ "messages": [{ "role": "user", "content": "..." }] }` (add `Accept: text/event-stream` for a streamed answer).
+Every request carries `Authorization: Bearer <jwt>`, checked on every call
+([src/auth/service-token.ts](src/auth/service-token.ts)):
+
+| Part | Must be |
+|---|---|
+| Header | `alg` HS256, `kid` `"v1"` (the key id picks the secret, so it can be changed later) |
+| Signature | HS256 with `AI_SERVICE_SECRET` (shared with the POS server, 32+ characters) |
+| Claims | `iss` `"sadahisab-pos"`, `aud` `"sadahisab-ai"`, `sub` user id, `tid` tenant id, `jti` uuid, `iat`, `exp` (at most 60 s after `iat`) |
+| Use | once: a `jti` already seen is refused |
+
+Then the user (`sub`) must exist and be active in this database, and belong to the tenant `tid`. Anything wrong gets an
+error reply and never reaches the AI: `401` for a missing or invalid token (with `WWW-Authenticate`), `403` for an
+unknown or disabled user or a `tid` that does not match, `503` when `AI_SERVICE_SECRET` is not set. A request with an
+`Authorization` header is judged only by its token; our own chat page keeps using its sign-in cookie.
+User ids come from the POS database, so this service must read the same database (see `DATABASE_URL`).
 
 Code: [src/chat/](src/chat/) (`routes.ts` sign-in and API, `agent.ts` the AI loop and its instructions,
 `ai-client.ts` the provider call, `page.ts` the page, `format.ts` tables, cards and charts). Tests use a fake AI
@@ -122,7 +174,8 @@ environment variables on Render).
    Supabase Data API's access (`anon`, `authenticated`) to the restored tables.
 2. **Server (Render):** New > Blueprint > this repository. `render.yaml` defines the service; enter `PG_HOST`,
    `DB_READONLY_USER` and `DB_READONLY_PASSWORD` from `.env.supabase` when asked.
-   Render generates `OAUTH_SECRET` and `DEV_ACCESS_KEY`; the public URL (OAuth issuer) comes from Render.
+   Render generates `OAUTH_SECRET`; the public URL (OAuth issuer) comes from Render. The dev shortcut stays off there
+   (no `DEV_USERNAME` / `DEV_ACCESS_KEY`).
 3. MCP endpoint: `https://<service>.onrender.com/mcp` (OAuth sign-in). The free plan sleeps after 15 idle
    minutes; the first request then takes up to a minute.
 

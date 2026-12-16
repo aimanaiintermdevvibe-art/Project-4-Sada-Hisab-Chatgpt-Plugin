@@ -39,13 +39,12 @@ services:
       # Production (same database as the login API): use id.
       - key: LOGIN_MATCH_BY
         value: username
-      # Optional dev shortcut without sign-in (/mcp/<DEV_ACCESS_KEY>). Delete both to turn it off.
-      - key: DEV_USERNAME
-        value: admin
-      - key: DEV_ACCESS_KEY
-        generateValue: true
+      # No dev shortcut (DEV_USERNAME / DEV_ACCESS_KEY) on a public server: everyone signs in.
       # Chat page /chat (our own chatbot). gemini has a free tier. Leave AI_API_KEY empty to keep the page off.
       - key: AI_PROVIDER
         value: gemini
       - key: AI_API_KEY
+        sync: false
+      # Chat API for the Saada Hisaab POS server: the shared secret its chat tokens are signed with (32+ characters).
+      - key: AI_SERVICE_SECRET
         sync: false

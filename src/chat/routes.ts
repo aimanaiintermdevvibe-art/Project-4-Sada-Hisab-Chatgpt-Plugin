@@ -9,8 +9,12 @@
  *   POST /chat/api/logout   throws the chat ticket away
  *   POST /chat/api/message  the conversation -> the AI answers, using the 16 questions (agent.ts)
  *
- * The chat ticket is a signed token (OAUTH_SECRET) in an HttpOnly cookie, so the page's script can never read it,
- * and SameSite=Strict, so other websites cannot use it. Like the plugin, nothing is stored on the server.
+ * Who may ask (POST /chat/api/message):
+ *   - the Saada Hisaab POS server, for its users: "Authorization: Bearer <token>", a 60-second, single-use token
+ *     signed with AI_SERVICE_SECRET, checked on EVERY call (auth/service-token.ts). Any problem = an error reply.
+ *   - our own chat page: the chat ticket, a signed token (OAUTH_SECRET) in an HttpOnly cookie, so the page's script
+ *     can never read it, and SameSite=Strict, so other websites cannot use it.
+ * Like the plugin, nothing is stored on the server.
  */
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { rateLimit } from "express-rate-limit";
@@ -19,6 +23,7 @@ import { AuthError, resolveCallerById, type Caller } from "../auth/caller.js";
 import { signToken, verifyToken } from "../auth/jwt.js";
 import type { LoginVerifier } from "../auth/login.js";
 import { messagePage, sendPage } from "../auth/login-page.js";
+import type { ServiceTokenVerifier } from "../auth/service-token.js";
 import type { AiSettings } from "../config.js";
 import { answer, type ChatTurn } from "./agent.js";
 import { AiError, type AiProblem } from "./ai-client.js";
@@ -36,6 +41,8 @@ export interface ChatOptions {
   sessionHours: number;
   /** Questions per user per hour (keeps the free AI quota from running out). */
   messagesPerHour: number;
+  /** Checks the POS server's token on every chat message that carries one (AI_SERVICE_SECRET). */
+  serviceTokens: ServiceTokenVerifier;
 }
 
 const COOKIE = "sh_chat";
@@ -111,6 +118,7 @@ const AI_PROBLEM_REPLIES: Record<AiProblem | "server", [status: number, message:
   bad_key: [502, "The AI service refused our API key. The administrator should check AI_API_KEY."],
   not_found: [502, "The AI model in the settings was not found. The administrator should check AI_MODEL."],
   other: [502, "The AI service could not answer this question. Please try again."],
+  cancelled: [499, "The question was cancelled."],
   server: [500, "Something went wrong while answering. Please try again."],
 };
 
@@ -209,6 +217,44 @@ export function chatRouter(o: ChatOptions): Router {
     res.json({ user: publicUser(res.locals.caller as Caller) });
   });
 
+  /**
+   * Who is asking a question. With an Authorization header it is the POS server, and ONLY its token counts
+   * (no falling back to a cookie): the token is checked, then its user must exist, be active, and belong to
+   * the business named in the token (tid). Without the header it is our chat page (the cookie).
+   */
+  async function requireAsker(req: Request, res: Response, next: NextFunction): Promise<void> {
+    if (req.headers.authorization === undefined) return requireUser(req, res, next);
+
+    const check = await o.serviceTokens.verify(req.headers.authorization);
+    if (!check.ok) {
+      log({ level: "warn", msg: "chat token refused", reason: check.reason });
+      if (check.status === 401) res.set("WWW-Authenticate", `Bearer realm="sadahisab-ai", error="invalid_token", error_description="${check.error}"`);
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+    let caller: Caller;
+    try {
+      caller = await resolveCallerById(check.userId);
+    } catch (err) {
+      if (err instanceof AuthError) {
+        log({ level: "warn", msg: "chat token refused", reason: `user: ${err.message}` });
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      log({ level: "error", msg: "chat caller lookup failed", error: (err as Error).message });
+      res.status(503).json({ error: "Saada Hisaab is temporarily unavailable." });
+      return;
+    }
+    if (caller.tenantId !== check.tenantId) {
+      log({ level: "warn", msg: "chat token refused", reason: "tid does not match the user's business" });
+      res.status(403).json({ error: "The token's business (tid) does not match this user." });
+      return;
+    }
+    res.locals.caller = caller;
+    res.locals.via = "pos";
+    next();
+  }
+
   // ---------- Questions ----------
   // Per signed-in user, so one busy user cannot use up everyone's free AI quota.
   const messageLimiter = rateLimit({
@@ -222,7 +268,7 @@ export function chatRouter(o: ChatOptions): Router {
     },
   });
 
-  router.post("/api/message", sameSiteOnly, requireUser, messageLimiter, async (req, res) => {
+  router.post("/api/message", sameSiteOnly, requireAsker, messageLimiter, async (req, res) => {
     const caller = res.locals.caller as Caller;
     const body = MessageBody.safeParse(req.body);
     const turns = body.success ? recentTurns(body.data.messages) : [];
@@ -232,16 +278,68 @@ export function chatRouter(o: ChatOptions): Router {
     }
 
     const started = Date.now();
-    const diary = { msg: "chat", tenant: caller.tenantId.slice(0, 8), provider: ai.provider };
-    try {
-      const result = await answer(ai, caller, turns);
-      log({ level: "info", ...diary, model: result.model, ms: Date.now() - started, tools: result.toolsUsed.length, outcome: "ok" });
-      res.json({ reply: result.reply, toolsUsed: result.toolsUsed });
-    } catch (err) {
+    const diary = { msg: "chat", via: res.locals.via ?? "page", tenant: caller.tenantId.slice(0, 8), provider: ai.provider };
+    // The customer closed the page: stop asking the AI (saves free quota).
+    const stop = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) stop.abort();
+    });
+    const finished = (result: { model: string; toolsUsed: string[] }, streamed: boolean) =>
+      log({ level: "info", ...diary, model: result.model, ms: Date.now() - started, tools: result.toolsUsed.length, streamed, outcome: "ok" });
+    const failed = (err: unknown): [number, string] => {
       const problem = err instanceof AiError ? err.kind : "server";
-      log({ level: "error", ...diary, ms: Date.now() - started, outcome: "error", problem, error: (err as Error).message });
-      const [status, message] = AI_PROBLEM_REPLIES[problem];
-      res.status(status).json({ error: message });
+      const outcome = problem === "cancelled" ? "cancelled" : "error";
+      log({ level: outcome === "error" ? "error" : "info", ...diary, ms: Date.now() - started, outcome, problem, error: (err as Error).message });
+      return AI_PROBLEM_REPLIES[problem];
+    };
+
+    // ---- Plain answer (one JSON reply), for clients that do not ask for a stream ----
+    if (!String(req.headers.accept ?? "").includes("text/event-stream")) {
+      try {
+        const result = await answer(ai, caller, turns, { signal: stop.signal });
+        finished(result, false);
+        res.json({ reply: result.reply, toolsUsed: result.toolsUsed });
+      } catch (err) {
+        const [status, message] = failed(err);
+        if (!res.writableEnded) res.status(status).json({ error: message });
+      }
+      return;
+    }
+
+    // ---- Streamed answer (Server-Sent Events): the words appear as the AI writes them ----
+    //   event: status  {"tool": "get_sales_summary"}   a tool is running
+    //   event: delta   {"text": "Your sales..."}        the next piece of the answer
+    //   event: reset   {}                              forget the text so far (not the answer after all)
+    //   event: done    {"reply": "...", "toolsUsed": [...]}   the whole answer
+    //   event: error   {"error": "...", "status": 503}  what went wrong
+    res.status(200).set({
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no", // tells proxies such as nginx not to hold the stream back
+    });
+    res.flushHeaders();
+    const send = (event: string, data: unknown) => {
+      if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    // A comment line every 15 s keeps proxies from closing a quiet connection while the AI thinks.
+    const ping = setInterval(() => {
+      if (!res.writableEnded) res.write(": ping\n\n");
+    }, 15_000);
+    try {
+      const result = await answer(ai, caller, turns, {
+        signal: stop.signal,
+        onText: (text) => send("delta", { text }),
+        onRestart: () => send("reset", {}),
+        onTool: (tool) => send("status", { tool }),
+      });
+      finished(result, true);
+      send("done", { reply: result.reply, toolsUsed: result.toolsUsed });
+    } catch (err) {
+      const [status, message] = failed(err);
+      send("error", { error: message, status });
+    } finally {
+      clearInterval(ping);
+      res.end();
     }
   });
 

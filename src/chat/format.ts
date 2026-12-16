@@ -32,7 +32,7 @@ const slotRules = SLOTS.light
 
 /** Styles for everything inside an answer (tables, cards, charts, callouts, follow-up buttons). */
 export const FORMAT_CSS = `
-  .msg.wide { width:min(700px, 92%); }
+  .msg.has-visuals { width:min(700px, 92%); }
   .msg p { margin:0 0 8px; }
   .msg p:last-child { margin-bottom:0; }
   .msg ul, .msg ol { margin:4px 0 8px; padding-left:22px; }

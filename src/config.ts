@@ -74,6 +74,11 @@ const schema = z
     NODE_ENV: z.string().default("development"),
 
     // ---------- Database ----------
+    // One connection string for the whole database login (switch databases by changing only this), e.g.
+    // postgresql://sh_mcp_readonly:<password>@<host>:5432/<database>?sslmode=require
+    // When set, it wins over PG_HOST, PG_PORT, DB_NAME, DB_READONLY_USER and DB_READONLY_PASSWORD (and PG_SSL if
+    // it has sslmode). Use the read-only login (db/sql/readonly-role.sql), never an admin login.
+    DATABASE_URL: optional(z.string()),
     PG_HOST: z.string().default("localhost"),
     PG_PORT: z.coerce.number().int().positive().default(5432),
     DB_NAME: z.string().min(1),
@@ -90,8 +95,9 @@ const schema = z
     ALLOWED_HOSTS: csv("localhost,127.0.0.1"),
     // Number of proxies in front of the app (Render: 1), so rate limits see the real client IP.
     TRUST_PROXY: z.coerce.number().int().min(0).default(process.env.RENDER ? 1 : 0),
-    // Public address of this server, used as the OAuth issuer. Defaults to Render's URL, else localhost.
-    PUBLIC_BASE_URL: optional(z.url()),
+    // Public address of this AI service (the same value the POS server calls), e.g. https://demoai.sadahisab.com/.
+    // Used as the OAuth issuer and as an allowed host. Defaults to Render's URL, else localhost.
+    AI_SERVICE_URL: optional(z.url()),
     RENDER_EXTERNAL_URL: optional(z.url()),
     RENDER_EXTERNAL_HOSTNAME: optional(z.string()),
 
@@ -116,6 +122,11 @@ const schema = z
     // When both are set, /mcp/<DEV_ACCESS_KEY> acts as DEV_USERNAME. Leave empty to disable.
     DEV_USERNAME: optional(z.string().min(1)),
     DEV_ACCESS_KEY: optional(z.string().min(24, "DEV_ACCESS_KEY must be at least 24 random characters")),
+
+    // ---------- Chat API called by the Saada Hisaab POS server ----------
+    // Shared with the POS server: it signs a token (HS256, kid "v1") for every chat message with this secret.
+    // Empty = chat requests with a POS token are refused (503); the chat page's own sign-in still works.
+    AI_SERVICE_SECRET: optional(z.string().min(32, "AI_SERVICE_SECRET must be at least 32 characters")),
 
     // ---------- Chat page /chat (our own chatbot, optional) ----------
     // Which AI answers in the chat page. Not needed for the ChatGPT/Claude plugin.
@@ -150,14 +161,54 @@ const schema = z
     }
   });
 
-const parsed = schema.safeParse(process.env);
+/**
+ * Splits a PostgreSQL connection string into the separate database settings.
+ * postgresql://user:pass@host:5432/db?sslmode=require -> PG_HOST, PG_PORT, DB_NAME, DB_READONLY_USER,
+ * DB_READONLY_PASSWORD, PG_SSL. Special characters in the user or password must be %-encoded (@ = %40).
+ */
+export function parseDatabaseUrl(raw: string): Record<string, string> {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new Error("not a valid connection string (expected postgresql://user:password@host:5432/database)");
+  }
+  if (url.protocol !== "postgresql:" && url.protocol !== "postgres:") {
+    throw new Error(`must start with postgresql:// (got ${url.protocol}//)`);
+  }
+  const out: Record<string, string> = {};
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1"); // IPv6 addresses come in [brackets]
+  if (host) out.PG_HOST = decodeURIComponent(host);
+  if (url.port) out.PG_PORT = url.port;
+  const database = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
+  if (database) out.DB_NAME = database;
+  if (url.username) out.DB_READONLY_USER = decodeURIComponent(url.username);
+  if (url.password) out.DB_READONLY_PASSWORD = decodeURIComponent(url.password);
+  // sslmode as libpq names it; prefer/allow leave PG_SSL as configured.
+  const sslmode = url.searchParams.get("sslmode");
+  if (sslmode === "disable") out.PG_SSL = "disable";
+  else if (sslmode === "require") out.PG_SSL = "require";
+  else if (sslmode === "verify-ca" || sslmode === "verify-full") out.PG_SSL = "verify";
+  return out;
+}
+
+let fromDatabaseUrl: Record<string, string> = {};
+if (process.env.DATABASE_URL?.trim()) {
+  try {
+    fromDatabaseUrl = parseDatabaseUrl(process.env.DATABASE_URL);
+  } catch (err) {
+    throw new Error(`Invalid configuration:\n  - DATABASE_URL: ${(err as Error).message}`);
+  }
+}
+
+const parsed = schema.safeParse({ ...process.env, ...fromDatabaseUrl });
 if (!parsed.success) {
   const problems = parsed.error.issues.map((i) => `  - ${i.path.join(".")}: ${i.message}`).join("\n");
   throw new Error(`Invalid configuration:\n${problems}`);
 }
 
 const c = parsed.data;
-const publicBaseUrl = (c.PUBLIC_BASE_URL ?? c.RENDER_EXTERNAL_URL ?? `http://localhost:${c.PORT}`).replace(/\/+$/, "");
+const publicBaseUrl = (c.AI_SERVICE_URL ?? c.RENDER_EXTERNAL_URL ?? `http://localhost:${c.PORT}`).replace(/\/+$/, "");
 const extraHosts = [new URL(publicBaseUrl).hostname, ...(c.RENDER_EXTERNAL_HOSTNAME ? [c.RENDER_EXTERNAL_HOSTNAME] : [])];
 
 const aiPreset = AI_PROVIDERS[c.AI_PROVIDER];
