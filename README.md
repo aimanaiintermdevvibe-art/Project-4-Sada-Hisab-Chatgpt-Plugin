@@ -30,7 +30,7 @@ Requires PostgreSQL 17 and Node 22+.
 copy .env.example .env          # then fill in the empty values (see Settings below)
 npm install
 npm run db:setup -- -BackupPath C:\path\to\sh_db.backup   # only for a NEW database (see below)
-npm test                         # 152 tests against the restored database (incl. the full OAuth flow and the chat page)
+npm test                         # 165 tests against the restored database (incl. the full OAuth flow and the chat page)
 npm run dev                      # http://localhost:3000, MCP endpoint /mcp (sign-in required)
 ```
 
@@ -139,9 +139,16 @@ then ask in plain words: "What is today's sale?", "What is my net profit this ye
 
 ### Chat API for the Saada Hisaab POS server
 
-The POS server calls the same endpoint for its users: `POST {AI_SERVICE_URL}/chat/api/message` with
-`{ "messages": [{ "role": "user", "content": "..." }] }` (add `Accept: text/event-stream` for a streamed answer).
-Every request carries `Authorization: Bearer <jwt>`, checked on every call
+The POS server's endpoints (a POS token on every call, no other sign-in):
+
+| Endpoint | Answer |
+|---|---|
+| `POST {AI_SERVICE_URL}/api/agent/message` | one JSON reply `{ "reply": "<markdown>", "toolsUsed": [...] }` |
+| `POST {AI_SERVICE_URL}/api/agent/message/stream` | always streamed (Server-Sent Events): `status` `{tool}`, `delta` `{text}`, `reset`, `done` `{reply, toolsUsed}`, `error` `{error, status}` |
+
+Body: the conversation so far, `{ "messages": [{ "role": "user", "content": "..." }, ...] }` (the last one is the
+question), or one question `{ "message": "...", "history": [...] }`. `POST /chat/api/message` also accepts a POS token
+(streamed with `Accept: text/event-stream`). Every request carries `Authorization: Bearer <jwt>`, checked on every call
 ([src/auth/service-token.ts](src/auth/service-token.ts)):
 
 | Part | Must be |

@@ -8,6 +8,8 @@
  *   GET  /chat/api/me       "am I still signed in?"
  *   POST /chat/api/logout   throws the chat ticket away
  *   POST /chat/api/message  the conversation -> the AI answers, using the 16 questions (agent.ts)
+ *   POST /api/agent/message          the POS server: one JSON reply      (POS token on every call)
+ *   POST /api/agent/message/stream   the POS server: a streamed answer   (POS token on every call)
  *
  * Who may ask (POST /chat/api/message):
  *   - the Saada Hisaab POS server, for its users: "Authorization: Bearer <token>", a 60-second, single-use token
@@ -68,12 +70,20 @@ const LoginBody = z.object({
   password: z.string().min(1).max(200),
 });
 
-const MessageBody = z.object({
-  messages: z
-    .array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().trim().min(1).max(12_000) }))
-    .min(1)
-    .max(60),
-});
+const Turn = z.object({ role: z.enum(["user", "assistant"]), content: z.string().trim().min(1).max(12_000) });
+/** The conversation so far, ending with the user's question. */
+const MessageBody = z.object({ messages: z.array(Turn).min(1).max(60) });
+/** Or one question, with the conversation before it (optional). */
+const SingleBody = z.object({ message: z.string().trim().min(1).max(12_000), history: z.array(Turn).max(60).optional() });
+
+/** The conversation to answer, from either body shape; empty when there is no question. */
+function questionTurns(body: unknown): ChatTurn[] {
+  const full = MessageBody.safeParse(body);
+  if (full.success) return recentTurns(full.data.messages);
+  const single = SingleBody.safeParse(body);
+  if (single.success) return recentTurns([...(single.data.history ?? []), { role: "user", content: single.data.message }]);
+  return [];
+}
 
 function readCookie(req: Request, name: string): string {
   for (const part of (req.headers.cookie ?? "").split(";")) {
@@ -122,8 +132,16 @@ const AI_PROBLEM_REPLIES: Record<AiProblem | "server", [status: number, message:
   server: [500, "Something went wrong while answering. Please try again."],
 };
 
-export function chatRouter(o: ChatOptions): Router {
+/**
+ * Two counters that share the same rules, limits and answering code:
+ *   chat   mounted at /chat        our chat page and its API (cookie sign-in, or a POS token)
+ *   agent  mounted at /api/agent   the POS server's API (a POS token on every call, nothing else):
+ *            POST /api/agent/message          one JSON reply   { reply, toolsUsed }
+ *            POST /api/agent/message/stream   always streamed  (status, delta, reset, done, error events)
+ */
+export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
   const router = Router();
+  const agent = Router();
 
   // No AI key: the page explains that the chat is off; the plugin keeps working.
   if (!o.ai) {
@@ -137,7 +155,10 @@ export function chatRouter(o: ChatOptions): Router {
     router.use("/api", (_req, res) => {
       res.status(503).json({ error: "The chat is not set up yet." });
     });
-    return router;
+    agent.use((_req, res) => {
+      res.status(503).json({ error: "The AI service is not set up yet (AI_API_KEY)." });
+    });
+    return { chat: router, agent };
   }
   const ai = o.ai;
   const audience = `${o.issuer}/chat`;
@@ -218,13 +239,19 @@ export function chatRouter(o: ChatOptions): Router {
   });
 
   /**
-   * Who is asking a question. With an Authorization header it is the POS server, and ONLY its token counts
-   * (no falling back to a cookie): the token is checked, then its user must exist, be active, and belong to
-   * the business named in the token (tid). Without the header it is our chat page (the cookie).
+   * Who is asking a question on /chat/api/message. With an Authorization header it is the POS server, and ONLY
+   * its token counts (no falling back to a cookie). Without the header it is our chat page (the cookie).
    */
   async function requireAsker(req: Request, res: Response, next: NextFunction): Promise<void> {
     if (req.headers.authorization === undefined) return requireUser(req, res, next);
+    return requirePosToken(req, res, next);
+  }
 
+  /**
+   * The POS server's token (auth/service-token.ts), checked on every call: missing or invalid = 401. Then its user
+   * must exist and be active (else 403) and belong to the business named in the token, tid (else 403).
+   */
+  async function requirePosToken(req: Request, res: Response, next: NextFunction): Promise<void> {
     const check = await o.serviceTokens.verify(req.headers.authorization);
     if (!check.ok) {
       log({ level: "warn", msg: "chat token refused", reason: check.reason });
@@ -268,10 +295,20 @@ export function chatRouter(o: ChatOptions): Router {
     },
   });
 
-  router.post("/api/message", sameSiteOnly, requireAsker, messageLimiter, async (req, res) => {
+  // The chat page's API: a stream when the client asks for one (Accept: text/event-stream), else one JSON reply.
+  router.post("/api/message", sameSiteOnly, requireAsker, messageLimiter, (req, res) => respond(req, res, "auto"));
+
+  // ---------- The POS server's API (/api/agent): a POS token on every call ----------
+  agent.post("/message", requirePosToken, messageLimiter, (req, res) => respond(req, res, "json"));
+  agent.post("/message/stream", requirePosToken, messageLimiter, (req, res) => respond(req, res, "stream"));
+  agent.all(["/message", "/message/stream"], (_req, res) => {
+    res.status(405).json({ error: "Use POST." });
+  });
+
+  /** Answers one question: as one JSON reply, or streamed as Server-Sent Events. */
+  async function respond(req: Request, res: Response, mode: "auto" | "json" | "stream"): Promise<void> {
     const caller = res.locals.caller as Caller;
-    const body = MessageBody.safeParse(req.body);
-    const turns = body.success ? recentTurns(body.data.messages) : [];
+    const turns = questionTurns(req.body);
     if (turns.at(-1)?.role !== "user") {
       res.status(400).json({ error: "Please type a question." });
       return;
@@ -293,8 +330,9 @@ export function chatRouter(o: ChatOptions): Router {
       return AI_PROBLEM_REPLIES[problem];
     };
 
-    // ---- Plain answer (one JSON reply), for clients that do not ask for a stream ----
-    if (!String(req.headers.accept ?? "").includes("text/event-stream")) {
+    // ---- Plain answer (one JSON reply) ----
+    const stream = mode === "stream" || (mode === "auto" && String(req.headers.accept ?? "").includes("text/event-stream"));
+    if (!stream) {
       try {
         const result = await answer(ai, caller, turns, { signal: stop.signal });
         finished(result, false);
@@ -341,7 +379,7 @@ export function chatRouter(o: ChatOptions): Router {
       clearInterval(ping);
       res.end();
     }
-  });
+  }
 
-  return router;
+  return { chat: router, agent };
 }

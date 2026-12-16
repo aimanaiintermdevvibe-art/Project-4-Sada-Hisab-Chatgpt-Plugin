@@ -176,3 +176,89 @@ describe("every bad token gets an error reply (and never reaches the AI)", () =>
     expect(r.body.error).toContain("AI_SERVICE_SECRET");
   });
 });
+
+describe("POS API: /api/agent/message and /api/agent/message/stream", () => {
+  const post = async (path: string, body: unknown, authorization?: string, headers: Record<string, string> = {}) => {
+    const res = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(authorization !== undefined ? { Authorization: authorization } : {}), ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let json: any = {};
+    try { json = JSON.parse(text); } catch {}
+    return { res, json, text };
+  };
+  const question = { messages: [{ role: "user", content: "Tell me about my business" }] };
+
+  it("/api/agent/message answers with one JSON reply", async () => {
+    const r = await post("/api/agent/message", question, `Bearer ${await posToken()}`);
+    expect(r.res.status, r.text).toBe(200);
+    expect(r.res.headers.get("content-type")).toContain("application/json");
+    expect(r.json).toEqual({ reply: "ok", toolsUsed: [] });
+    expect(aiRequests[0].messages[0].content).toContain("Demo Account");
+  });
+
+  it("/api/agent/message/stream always streams (no Accept header needed)", async () => {
+    const r = await post("/api/agent/message/stream", question, `Bearer ${await posToken()}`);
+    expect(r.res.status).toBe(200);
+    expect(r.res.headers.get("content-type")).toContain("text/event-stream");
+    expect(r.text).toContain("event: delta");
+    expect(r.text).toContain('event: done\ndata: {"reply":"ok","toolsUsed":[]}');
+  });
+
+  it("also accepts one question as { message, history }", async () => {
+    const r = await post(
+      "/api/agent/message",
+      { message: "And this month?", history: [{ role: "user", content: "What is today's sale?" }, { role: "assistant", content: "PKR 0" }] },
+      `Bearer ${await posToken()}`,
+    );
+    expect(r.res.status, r.text).toBe(200);
+    expect(aiRequests[0].messages.slice(1)).toEqual([
+      { role: "user", content: "What is today's sale?" },
+      { role: "assistant", content: "PKR 0" },
+      { role: "user", content: "And this month?" },
+    ]);
+  });
+
+  it.each(["/api/agent/message", "/api/agent/message/stream"])("%s: no token = 401, even with a chat page cookie", async (path) => {
+    const login = await fetch(`${base}/chat/api/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: USER_A, password: PASSWORD }),
+    });
+    const cookie = login.headers.getSetCookie().find((c) => c.startsWith("sh_chat="))!.split(";")[0]!;
+    const r = await post(path, question, undefined, { Cookie: cookie });
+    expect(r.res.status).toBe(401);
+    expect(r.json.error).toMatch(/Authorization: Bearer/);
+    expect(r.res.headers.get("www-authenticate")).toContain("invalid_token");
+    expect(aiRequests).toHaveLength(0);
+  });
+
+  it.each(["/api/agent/message", "/api/agent/message/stream"])("%s: bad, reused or mismatched tokens are refused", async (path) => {
+    expect((await post(path, question, "Bearer not-a-jwt")).res.status).toBe(401);
+    const once = await posToken();
+    expect((await post(path, question, `Bearer ${once}`)).res.status).toBe(200);
+    expect((await post(path, question, `Bearer ${once}`)).json.error).toBe("Token already used.");
+    expect((await post(path, question, `Bearer ${await posToken({ tid: B.tenantId })}`)).res.status).toBe(403);
+  });
+
+  it("a token used on one endpoint cannot be used on the other", async () => {
+    const token = await posToken();
+    expect((await post("/api/agent/message", question, `Bearer ${token}`)).res.status).toBe(200);
+    expect((await post("/api/agent/message/stream", question, `Bearer ${token}`)).res.status).toBe(401);
+  });
+
+  it("no question = 400; GET = 405", async () => {
+    expect((await post("/api/agent/message", { messages: [] }, `Bearer ${await posToken()}`)).res.status).toBe(400);
+    expect((await fetch(`${base}/api/agent/message`)).status).toBe(405);
+    expect((await fetch(`${base}/api/agent/message/stream`)).status).toBe(405);
+  });
+
+  it("without an AI key the endpoints say so (503)", async () => {
+    useApp({ ai: null });
+    const r = await post("/api/agent/message", question, `Bearer ${await posToken()}`);
+    expect(r.res.status).toBe(503);
+    expect(r.json.error).toContain("AI_API_KEY");
+  });
+});

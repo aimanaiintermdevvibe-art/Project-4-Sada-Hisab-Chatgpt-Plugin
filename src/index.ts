@@ -48,7 +48,11 @@ async function main(): Promise<void> {
       }`,
     );
     console.error(
-      `  Chat API for the POS server: ${config.AI_SERVICE_SECRET ? `on, POST ${config.PUBLIC_BASE_URL}/chat/api/message with a Bearer token (kid v1)` : "tokens refused (set AI_SERVICE_SECRET)"}`,
+      `  Chat API for the POS server: ${
+        config.AI_SERVICE_SECRET
+          ? `on, POST ${config.PUBLIC_BASE_URL}/api/agent/message and /api/agent/message/stream with a Bearer token (kid v1)`
+          : "tokens refused (set AI_SERVICE_SECRET)"
+      }`,
     );
     console.error(
       `  Database: ${config.PG_HOST}/${config.DB_NAME} (ssl: ${config.PG_SSL})${config.DATABASE_URL ? " from DATABASE_URL" : ""}`,

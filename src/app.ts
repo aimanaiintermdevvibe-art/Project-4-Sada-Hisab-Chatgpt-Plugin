@@ -38,7 +38,7 @@ import { SCOPE_READ, SUPPORTED_SCOPES } from "./auth/scopes.js";
 // Checks the token the Saada Hisaab POS server sends with every chat message
 import { SERVICE_TOKEN, ServiceTokenVerifier } from "./auth/service-token.js";
 // Our own chat page (src/chat/): sign-in, the page, and questions answered by an AI
-import { chatRouter } from "./chat/routes.js";
+import { chatRoutes } from "./chat/routes.js";
 // Settings from .env
 import { config, type AiSettings } from "./config.js";
 // Prepares a fresh clerk (server.ts)
@@ -207,23 +207,24 @@ export function createApp(options: AppOptions = {}) {
   // Any other way of knocking (e.g. opening /mcp in a browser = GET) -> 405 "Method not allowed"
   app.all("/mcp", (_req, res) => jsonRpcError(res, 405, "Method not allowed"));
 
-  // ---------- Checkpoint 5: our own chat page /chat (no ChatGPT or Claude account needed) ----------
-  // The customer signs in on our page and types questions. An AI (Gemini, Groq, ...) answers using
-  // the same 16 questions and the same locked drawer. Off until AI_API_KEY is set (see src/chat/).
-  app.use(
-    "/chat",
-    chatRouter({
-      issuer: base,
-      ai: options.ai === undefined ? config.AI : (options.ai ?? undefined),
-      loginVerifier,
-      sessionHours: config.CHAT_SESSION_HOURS,
-      messagesPerHour: config.CHAT_MESSAGES_PER_HOUR,
-      // The POS server's chat token: checked on every chat message that carries one (kid "v1" = AI_SERVICE_SECRET)
-      serviceTokens: new ServiceTokenVerifier({
-        [SERVICE_TOKEN.currentKid]: options.aiServiceSecret === undefined ? config.AI_SERVICE_SECRET : (options.aiServiceSecret ?? undefined),
-      }),
+  // ---------- Checkpoint 5: our own chat page /chat, and the POS server's API /api/agent ----------
+  // The customer signs in on our page and types questions, or the POS server sends its users' questions with a
+  // signed token. An AI (Gemini, Groq, ...) answers using the same 16 questions and the same locked drawer.
+  // Off until AI_API_KEY is set (see src/chat/).
+  const chat = chatRoutes({
+    issuer: base,
+    ai: options.ai === undefined ? config.AI : (options.ai ?? undefined),
+    loginVerifier,
+    sessionHours: config.CHAT_SESSION_HOURS,
+    messagesPerHour: config.CHAT_MESSAGES_PER_HOUR,
+    // The POS server's token: checked on every call that carries one (kid "v1" = AI_SERVICE_SECRET)
+    serviceTokens: new ServiceTokenVerifier({
+      [SERVICE_TOKEN.currentKid]: options.aiServiceSecret === undefined ? config.AI_SERVICE_SECRET : (options.aiServiceSecret ?? undefined),
     }),
-  );
+  });
+  app.use("/chat", chat.chat);
+  // POST /api/agent/message (one JSON reply) and /api/agent/message/stream (streamed): a POS token on every call
+  app.use("/api/agent", chat.agent);
 
   // ---------- Checkpoint 6: test back door /mcp/<DEV_ACCESS_KEY> (no sign-in) ----------
   // Only opened when BOTH DEV_ACCESS_KEY and DEV_USERNAME are set in .env.
