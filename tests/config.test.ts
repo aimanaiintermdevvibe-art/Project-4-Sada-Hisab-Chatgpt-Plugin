@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { parseDatabaseUrl } from "../src/config.js";
 
@@ -35,5 +36,39 @@ describe("DATABASE_URL", () => {
   it("rejects other databases and broken strings with a clear message", () => {
     expect(() => parseDatabaseUrl("mysql://u:p@host/db")).toThrow(/postgresql:\/\//);
     expect(() => parseDatabaseUrl("not a connection string")).toThrow(/not a valid connection string/);
+  });
+});
+
+// Settings exactly as they come from a .env file: the server is started in a separate process with these values.
+
+function loadSettings(values: Record<string, string>): { PG_SSL: string; PORT: number } {
+  const out = execFileSync(
+    process.execPath,
+    ["--import", "tsx", "-e", "import('./src/config.ts').then(({ config }) => console.log(JSON.stringify({ PG_SSL: config.PG_SSL, PORT: config.PORT })))"],
+    { env: { ...process.env, ENV_FILE: "__none__", ...values }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+  return JSON.parse(out.trim().split("\n").at(-1)!);
+}
+
+describe("settings from .env", () => {
+  it("an empty value (KEY=) means the default", () => {
+    expect(loadSettings({ PG_SSL: "", PORT: "" })).toEqual({ PG_SSL: "disable", PORT: 3000 });
+  });
+
+  it("PG_SSL ignores case, spaces and Windows line ends, and accepts true/false and verify-full", () => {
+    expect(loadSettings({ PG_SSL: " Require\r" }).PG_SSL).toBe("require");
+    expect(loadSettings({ PG_SSL: "true" }).PG_SSL).toBe("require");
+    expect(loadSettings({ PG_SSL: "false" }).PG_SSL).toBe("disable");
+    expect(loadSettings({ PG_SSL: "verify-full", PG_SSL_CA_FILE: "ca.pem" }).PG_SSL).toBe("verify");
+  });
+
+  it("an unknown PG_SSL stops the server with a clear message", () => {
+    let message = "";
+    try {
+      loadSettings({ PG_SSL: "prefer" });
+    } catch (err) {
+      message = String((err as { stderr?: string }).stderr);
+    }
+    expect(message).toContain("PG_SSL: use disable, require or verify");
   });
 });

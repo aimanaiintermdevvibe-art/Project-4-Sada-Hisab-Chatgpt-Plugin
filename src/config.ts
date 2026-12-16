@@ -66,6 +66,13 @@ const csv = (fallback: string) =>
     .default(fallback)
     .transform((s) => s.split(",").map((h) => h.trim()).filter(Boolean));
 
+/** Other ways people write PG_SSL. */
+const SSL_ALIASES: Record<string, string> = {
+  true: "require", on: "require", "1": "require", yes: "require",
+  false: "disable", off: "disable", "0": "disable", no: "disable",
+  "verify-full": "verify", "verify-ca": "verify",
+};
+
 /** An optional setting where an empty value (`KEY=`) means "not set". */
 const optional = <T extends z.ZodType>(schema: T) => z.preprocess((v) => (v === "" ? undefined : v), schema.optional());
 
@@ -84,8 +91,12 @@ const schema = z
     DB_NAME: z.string().min(1),
     DB_READONLY_USER: z.string().min(1),
     DB_READONLY_PASSWORD: z.string().min(1),
-    // disable: local PostgreSQL. require: encrypted (Supabase). verify: encrypted + certificate checked against PG_SSL_CA_FILE.
-    PG_SSL: z.enum(["disable", "require", "verify"]).default("disable"),
+    // disable: local PostgreSQL. require: encrypted (Supabase, cloud). verify: encrypted + certificate checked against
+    // PG_SSL_CA_FILE. Also accepted: true/on/1 (= require), false/off/0 (= disable), verify-full/verify-ca (= verify).
+    PG_SSL: z.preprocess(
+      (v) => (typeof v === "string" ? (SSL_ALIASES[v.toLowerCase()] ?? v.toLowerCase()) : v),
+      z.enum(["disable", "require", "verify"], { error: "use disable, require or verify" }).default("disable"),
+    ),
     PG_SSL_CA_FILE: optional(z.string()),
 
     // ---------- HTTP ----------
@@ -201,7 +212,14 @@ if (process.env.DATABASE_URL?.trim()) {
   }
 }
 
-const parsed = schema.safeParse({ ...process.env, ...fromDatabaseUrl });
+// Spaces and Windows line ends around a value are ignored, and an empty value (KEY=) means "not set",
+// so the default applies (e.g. an empty PG_SSL= is "disable", an empty PORT= is 3000).
+const settings = Object.fromEntries(
+  Object.entries({ ...process.env, ...fromDatabaseUrl })
+    .map(([key, value]) => [key, typeof value === "string" ? value.trim() : value])
+    .filter(([, value]) => value !== ""),
+);
+const parsed = schema.safeParse(settings);
 if (!parsed.success) {
   const problems = parsed.error.issues.map((i) => `  - ${i.path.join(".")}: ${i.message}`).join("\n");
   throw new Error(`Invalid configuration:\n${problems}`);
