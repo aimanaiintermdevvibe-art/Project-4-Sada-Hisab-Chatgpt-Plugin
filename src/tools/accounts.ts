@@ -9,6 +9,7 @@ const ACCOUNT_TYPES = ["ASSET", "LIABILITY", "EQUITY", "INCOME", "EXPENSE"] as c
 
 const listAccounts = defineTool({
   name: "list_accounts",
+  adminOnly: true, // business-wide figures: admins only (access.ts)
   title: "List chart of accounts",
   description:
     "Lists the business's chart of accounts (account code, name, type, parent) with each account's balance " +
@@ -72,6 +73,7 @@ async function findAccount(db: TenantDb, text: string) {
 
 const getAccountLedger = defineTool({
   name: "get_account_ledger",
+  adminOnly: true, // business-wide figures: admins only (access.ts)
   title: "Get account ledger",
   description:
     "Shows one account's ledger: opening balance, every journal line in the period with a running balance, " +
@@ -218,6 +220,7 @@ function balancesUnder(accounts: AccountRow[], code: string) {
 
 const getCashAndBankBalances = defineTool({
   name: "get_cash_and_bank_balances",
+  adminOnly: true, // business-wide figures: admins only (access.ts)
   title: "Get cash and bank balances",
   description:
     "Returns how much money the business has: the balance of each cash account and each bank account " +

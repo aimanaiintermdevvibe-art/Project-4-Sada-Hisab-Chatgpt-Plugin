@@ -45,6 +45,7 @@ const isCogs = (a: AccountRow) => a.codePath.includes(CODES.COGS) || /cost of go
 
 const getTrialBalance = defineTool({
   name: "get_trial_balance",
+  adminOnly: true, // business-wide figures: admins only (access.ts)
   title: "Get trial balance",
   description:
     "Returns the trial balance as of a date: each account's net debit or credit balance, and the debit and " +
@@ -81,6 +82,7 @@ const getTrialBalance = defineTool({
 
 const getProfitAndLoss = defineTool({
   name: "get_profit_and_loss",
+  adminOnly: true, // business-wide figures: admins only (access.ts)
   title: "Get profit and loss",
   description:
     "Returns the profit and loss (income statement) for a period: income by account, cost of goods sold, " +
@@ -120,6 +122,7 @@ const getProfitAndLoss = defineTool({
 
 const getBalanceSheet = defineTool({
   name: "get_balance_sheet",
+  adminOnly: true, // business-wide figures: admins only (access.ts)
   title: "Get balance sheet",
   description:
     "Returns the balance sheet as of a date: assets, liabilities and equity grouped by heading (e.g. Current " +

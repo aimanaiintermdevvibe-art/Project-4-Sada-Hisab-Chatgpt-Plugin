@@ -476,3 +476,25 @@ describe("streaming answers (what the chat page uses)", () => {
     expect(aiRequests).toHaveLength(1);
   });
 });
+
+describe("the chat AI follows the user's role", () => {
+  it("a cashier's AI is told the rules and offered only the questions a cashier may ask", async () => {
+    replies = [text("ok")];
+    await ask(await signIn("cashier"), "What is my net profit?");
+    const tools = (aiRequests[0]!.body.tools as { function: { name: string } }[]).map((t) => t.function.name);
+    expect(tools).toHaveLength(10);
+    expect(tools).not.toContain("get_profit_and_loss");
+    expect(tools).toContain("get_sales_summary");
+    const briefing = sent(0)[0].content as string;
+    expect(briefing).toContain("is a CASHIER");
+    expect(briefing).toMatch(/only the records .* created/);
+    expect(briefing).toContain("for admins only");
+  });
+
+  it("an admin's AI gets all 16 questions and the whole business", async () => {
+    replies = [text("ok")];
+    await ask(await signIn(USER_A), "hi");
+    expect(aiRequests[0]!.body.tools).toHaveLength(16);
+    expect(sent(0)[0].content).toContain("is an ADMIN");
+  });
+});

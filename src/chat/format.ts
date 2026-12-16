@@ -257,6 +257,7 @@ export const FORMAT_JS = String.raw`(() => {
 
   // ---------- Markdown ----------
   const FENCE = /^\s*\x60{3,}\s*([\w-]*)\s*$/;
+  const BARE = /^\s*(kpi|chart|suggest)\s*$/i;
   const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
   const QUOTE = /^\s*>\s?/;
   const WARN = /^\s*(⚠|\*\*\s*(data\s+)?warning|warning\b)/i;
@@ -265,7 +266,7 @@ export const FORMAT_JS = String.raw`(() => {
   const HEADING = /^\s*#{1,6}\s+/;
   const isRow = (l) => /^\s*\|.*\|\s*$/.test(l);
   const isSeparator = (l) => /^[\s|:-]+$/.test(l) && l.indexOf("-") !== -1;
-  const isPlain = (l) => l.trim() !== "" && !FENCE.test(l) && !RULE.test(l) && !QUOTE.test(l) && !isRow(l) &&
+  const isPlain = (l) => l.trim() !== "" && !FENCE.test(l) && !BARE.test(l) && !RULE.test(l) && !QUOTE.test(l) && !isRow(l) &&
     !BULLET.test(l) && !NUMBER.test(l) && !HEADING.test(l);
   const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
 
@@ -313,6 +314,12 @@ export const FORMAT_JS = String.raw`(() => {
         const body = take((l) => !/^\s*\x60{3,}\s*$/.test(l));
         i++; // the closing fence
         out.push(block(fence[1].toLowerCase(), body.join("\n")));
+      } else if (BARE.test(line) && i + 1 < lines.length && /^\s*[[{]/.test(lines[i + 1])) {
+        // The AI sometimes forgets the backticks: "suggest" on its own line, then the JSON.
+        const lang = line.trim().toLowerCase();
+        i++;
+        const body = take((l) => l.trim() !== "");
+        out.push(parseJson(body.join("\n")) === undefined ? "<p>" + body.map(inline).join("<br>") + "</p>" : block(lang, body.join("\n")));
       } else if (RULE.test(line)) {
         out.push("<hr>");
         i++;
@@ -324,7 +331,8 @@ export const FORMAT_JS = String.raw`(() => {
         out.push("<h3>" + inline(line.replace(HEADING, "")) + "</h3>");
         i++;
       } else {
-        const para = take(isPlain);
+        // This line always belongs to the paragraph (so the loop always moves on), then the plain lines after it.
+        const para = [lines[i++]].concat(take(isPlain));
         out.push(/^\s*⚠/.test(para[0]) ? callout(para) : "<p>" + para.map(inline).join("<br>") + "</p>");
       }
     }

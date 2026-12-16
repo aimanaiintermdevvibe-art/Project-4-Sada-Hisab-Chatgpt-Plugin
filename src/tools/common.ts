@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { config } from "../config.js";
+import type { Caller } from "../auth/caller.js";
 import { containsPattern, type TenantDb } from "../db/tenant.js";
+import { seesWholeBusiness } from "./access.js";
 import { ToolError } from "./framework.js";
 
 // ---------- Invoice lookup ----------
@@ -13,19 +15,27 @@ const INVOICE_TABLES = {
 /**
  * Turns what the user typed into one invoice number: an exact match, or the only invoice whose
  * number contains the text. Several partial matches raise a ToolError listing them so ChatGPT can ask.
+ * Non-admins only find invoices they created (access.ts).
  */
-export async function resolveInvoiceNumber(db: TenantDb, kind: keyof typeof INVOICE_TABLES, text: string): Promise<string> {
+export async function resolveInvoiceNumber(
+  db: TenantDb,
+  kind: keyof typeof INVOICE_TABLES,
+  text: string,
+  caller: Caller,
+): Promise<string> {
   const t = INVOICE_TABLES[kind];
+  const own = seesWholeBusiness(caller) ? "" : ` AND "userId" = $4`;
   const rows = await db.query<{ invoiceNumber: string }>(
     `SELECT "invoiceNumber" FROM ${t.table}
-      WHERE "tenantId" = $1 AND NOT "isDeleted" AND "invoiceNumber" ILIKE $2
+      WHERE "tenantId" = $1 AND NOT "isDeleted" AND "invoiceNumber" ILIKE $2${own}
       ORDER BY ("invoiceNumber" = $3) DESC, "createdAt" DESC
       LIMIT 6`,
-    [containsPattern(text), text],
+    [containsPattern(text), text, ...(own ? [caller.userId] : [])],
   );
   const first = rows[0];
   if (!first) {
-    throw new ToolError(`No ${t.label} numbered ${text} was found. Use ${t.hint} to search by party, date or amount.`);
+    const among = own ? " among the invoices you created" : "";
+    throw new ToolError(`No ${t.label} numbered ${text} was found${among}. Use ${t.hint} to search by party, date or amount.`);
   }
   if (first.invoiceNumber === text || rows.length === 1) return first.invoiceNumber;
   const shown = rows.slice(0, 5).map((r) => r.invoiceNumber).join(", ");

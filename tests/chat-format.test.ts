@@ -158,3 +158,17 @@ describe("nothing the AI writes can run as HTML", () => {
     expect(html).not.toMatch(/data-x="1"/);
   });
 });
+
+describe("blocks the AI wrote without backticks", () => {
+  it('"suggest" on its own line followed by JSON still becomes buttons', () => {
+    const html = fmt.render('Ask an admin for the profit.\nsuggest\n["Show my sales summary", "Who are my top customers?"]');
+    expect(html).toContain('data-ask="Show my sales summary"');
+    expect(html).not.toContain(">suggest<");
+  });
+
+  it("a bare kpi line followed by JSON becomes cards; ordinary text is left alone", () => {
+    expect(fmt.render('kpi\n[{"label": "Net sales", "value": "PKR 840"}]')).toContain('<div class="kpis">');
+    expect(fmt.render("suggest\nnot json at all")).toContain("<p>");
+    expect(fmt.render("I suggest you check the ledger.")).toBe("<p>I suggest you check the ledger.</p>");
+  });
+});

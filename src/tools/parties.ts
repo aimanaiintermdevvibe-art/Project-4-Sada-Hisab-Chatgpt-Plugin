@@ -2,6 +2,7 @@ import { z } from "zod";
 import { containsPattern, Params } from "../db/tenant.js";
 import { localDate, localDateTime, todayLocalSql } from "../db/time.js";
 import { currency, limit, round2 } from "./common.js";
+import { onlyOwn, scopeNote } from "./access.js";
 import { defineTool } from "./framework.js";
 
 /** Unpaid balance of a sales/purchase invoice: net amount minus payments allocated to it. */
@@ -21,11 +22,13 @@ const searchParties = defineTool({
     query: z.string().trim().min(1).max(100).optional().describe("Name, NTN/CNIC or phone (partial match). Omit to list all."),
     limit: limit(20, 100),
   },
-  async run(args, db) {
-    const result: Record<string, unknown> = { currency: currency() };
+  async run(args, db, caller) {
+    // Everyone can find customers and vendors; for non-admins the figures come only from their own invoices.
+    const result: Record<string, unknown> = { currency: currency(), ...scopeNote(caller) };
 
     if (args.kind !== "vendor") {
       const p = new Params();
+      const own = onlyOwn(caller, 'i."userId"', (v) => p.add(v)).map((c) => ` AND ${c}`).join("");
       const where = [`b."tenantId" = $1`, `NOT b."isDeleted"`];
       if (args.query) {
         const q = p.add(containsPattern(args.query));
@@ -37,13 +40,13 @@ const searchParties = defineTool({
                 COALESCE((SELECT sum(i."netAmount" - ${paidSql("saleInvoiceId", "i")})
                             FROM "Invoice" i
                            WHERE i."tenantId" = $1 AND i."buyerId" = b.id AND NOT i."isDeleted"
-                             AND i.status = 'COMPLETE' AND i."paymentStatus" = 'DUE'), 0) AS outstanding
+                             AND i.status = 'COMPLETE' AND i."paymentStatus" = 'DUE'${own}), 0) AS outstanding
            FROM "Buyer" b
            CROSS JOIN LATERAL (
              SELECT count(*) AS invoices, COALESCE(sum(i."netAmount"), 0) AS "totalSales",
                     max(${localDate('i."createdAt"')}) AS "lastInvoiceDate"
                FROM "Invoice" i
-              WHERE i."tenantId" = $1 AND i."buyerId" = b.id AND NOT i."isDeleted" AND i.status = 'COMPLETE'
+              WHERE i."tenantId" = $1 AND i."buyerId" = b.id AND NOT i."isDeleted" AND i.status = 'COMPLETE'${own}
            ) s
           WHERE ${where.join(" AND ")}
           ORDER BY s."totalSales" DESC, b."businessName"
@@ -54,6 +57,7 @@ const searchParties = defineTool({
 
     if (args.kind !== "customer") {
       const p = new Params();
+      const own = onlyOwn(caller, 'pi."userId"', (v) => p.add(v)).map((c) => ` AND ${c}`).join("");
       const where = [`v."tenantId" = $1`, `NOT v."isDeleted"`];
       if (args.query) {
         const q = p.add(containsPattern(args.query));
@@ -65,13 +69,13 @@ const searchParties = defineTool({
                 COALESCE((SELECT sum(pi."netAmount" - ${paidSql("purchaseInvoiceId", "pi")})
                             FROM "PurchaseInvoice" pi
                            WHERE pi."tenantId" = $1 AND pi."vendorId" = v.id AND NOT pi."isDeleted"
-                             AND pi.status = 'COMPLETE' AND pi."paymentStatus" = 'DUE'), 0) AS outstanding
+                             AND pi.status = 'COMPLETE' AND pi."paymentStatus" = 'DUE'${own}), 0) AS outstanding
            FROM "Vendor" v
            CROSS JOIN LATERAL (
              SELECT count(*) AS invoices, COALESCE(sum(pi."netAmount"), 0) AS "totalPurchases",
                     max(${localDate('pi."createdAt"')}) AS "lastInvoiceDate"
                FROM "PurchaseInvoice" pi
-              WHERE pi."tenantId" = $1 AND pi."vendorId" = v.id AND NOT pi."isDeleted" AND pi.status = 'COMPLETE'
+              WHERE pi."tenantId" = $1 AND pi."vendorId" = v.id AND NOT pi."isDeleted" AND pi.status = 'COMPLETE'${own}
            ) s
           WHERE ${where.join(" AND ")}
           ORDER BY s."totalPurchases" DESC, v.name
@@ -95,7 +99,7 @@ const getOutstandingInvoices = defineTool({
     party: z.string().trim().min(1).max(100).optional().describe("Customer or vendor name (partial match)."),
     limit: limit(50, 200),
   },
-  async run(args, db) {
+  async run(args, db, caller) {
     const sales = args.kind === "sales";
     const t = sales
       ? { table: '"Invoice"', alias: "i", party: `COALESCE(w.name, b."businessName")`, alloc: "saleInvoiceId" as const,
@@ -105,7 +109,10 @@ const getOutstandingInvoices = defineTool({
           joins: `LEFT JOIN "Vendor" v ON v.id = i."vendorId" AND v."tenantId" = $1` };
 
     const p = new Params();
-    const where = [`i."tenantId" = $1`, `NOT i."isDeleted"`, `i.status = 'COMPLETE'`, `i."paymentStatus" = 'DUE'`];
+    const where = [
+      `i."tenantId" = $1`, `NOT i."isDeleted"`, `i.status = 'COMPLETE'`, `i."paymentStatus" = 'DUE'`,
+      ...onlyOwn(caller, 'i."userId"', (v) => p.add(v)),
+    ];
     if (args.party) where.push(`${t.party} ILIKE ${p.add(containsPattern(args.party))}`);
 
     const rows = await db.query<{
@@ -140,6 +147,7 @@ const getOutstandingInvoices = defineTool({
     return {
       kind: args.kind,
       currency: currency(),
+      ...scopeNote(caller),
       totalBalanceDue: round2(rows.reduce((s, r) => s + r.balanceDue, 0)),
       invoiceCount: rows.length,
       byParty: [...byParty.values()].sort((a, b) => b.balanceDue - a.balanceDue),

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { containsPattern, Params } from "../db/tenant.js";
 import { dateRangeConditions, localDateTime } from "../db/time.js";
 import { checkRange, currency, fromDate, limit, offset, resolveInvoiceNumber, round2, toDate } from "./common.js";
+import { onlyOwn, scopeNote } from "./access.js";
 import { defineTool, ToolError } from "./framework.js";
 
 const FROM_PURCHASE = `
@@ -31,10 +32,10 @@ const listPurchaseInvoices = defineTool({
     limit: limit(20, 100),
     offset,
   },
-  async run(args, db) {
+  async run(args, db, caller) {
     checkRange(args.from, args.to);
     const p = new Params();
-    const where = [`pi."tenantId" = $1`, `NOT pi."isDeleted"`];
+    const where = [`pi."tenantId" = $1`, `NOT pi."isDeleted"`, ...onlyOwn(caller, 'pi."userId"', (v) => p.add(v))];
     if (args.status !== "ALL") where.push(`pi.status = ${p.add(args.status)}::"InvoiceStatus"`);
     where.push(...dateRangeConditions('pi."createdAt"', (v) => p.add(v), args.from, args.to));
     if (args.vendor) where.push(`v.name ILIKE ${p.add(containsPattern(args.vendor))}`);
@@ -63,6 +64,7 @@ const listPurchaseInvoices = defineTool({
     );
     return {
       currency: currency(),
+      ...scopeNote(caller),
       totals: totals && {
         invoices: totals.count,
         grossAmount: round2(totals.gross),
@@ -88,8 +90,11 @@ const getPurchaseInvoice = defineTool({
   input: {
     invoice_number: z.string().trim().min(1).max(60).describe("The purchase invoice number, or a unique part of it."),
   },
-  async run(args, db) {
-    const invoiceNumber = await resolveInvoiceNumber(db, "purchase", args.invoice_number);
+  async run(args, db, caller) {
+    const invoiceNumber = await resolveInvoiceNumber(db, "purchase", args.invoice_number, caller);
+    const p = new Params();
+    const number = p.add(invoiceNumber);
+    const own = onlyOwn(caller, 'pi."userId"', (v) => p.add(v)).map((c) => ` AND ${c}`).join("");
     const [inv] = await db.query<Record<string, unknown> & { id: string }>(
       `SELECT pi.id, pi."invoiceNumber", ${localDateTime('pi."createdAt"')} AS date, v.name AS vendor, v.phone AS "vendorPhone",
               v."ntnCnic" AS "vendorNtnCnic", pi.status::text AS status, pi."paymentStatus"::text AS "paymentStatus",
@@ -97,9 +102,9 @@ const getPurchaseInvoice = defineTool({
               br.name AS branch, u."fullName" AS "createdBy"
        ${FROM_PURCHASE}
        LEFT JOIN "User" u ON u.id = pi."userId" AND u."tenantId" = $1
-       WHERE pi."tenantId" = $1 AND pi."invoiceNumber" = $2 AND NOT pi."isDeleted"
+       WHERE pi."tenantId" = $1 AND pi."invoiceNumber" = ${number} AND NOT pi."isDeleted"${own}
        ORDER BY pi."createdAt" DESC LIMIT 1`,
-      [invoiceNumber],
+      p.values,
     );
     if (!inv) throw new ToolError(`No purchase invoice numbered ${invoiceNumber} was found.`);
     const { id, ...invoice } = inv;

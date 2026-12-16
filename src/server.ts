@@ -15,9 +15,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Caller } from "./auth/caller.js";
 // Settings from .env (currency PKR, Pakistan time)
 import { config } from "./config.js";
-// Puts each question on the counter: 
+// Puts each question on the counter:
 // read-only and locked to the customer's business
 import { registerReadTool } from "./tools/framework.js";
+// Who may see what, by role
+import { seesWholeBusiness } from "./tools/access.js";
 // The 8 folders of questions the clerk can answer
 import { accountTools } from "./tools/accounts.js";
 import { businessTools } from "./tools/business.js";
@@ -40,6 +42,10 @@ export const ALL_TOOLS = [
   ...productTools, // 1: products & stock
 ];
 
+// The questions this customer may ask: everything for an ADMIN; other roles do not get the admins-only
+// business-wide reports (accounts, ledger, cash & bank, trial balance, profit & loss, balance sheet).
+export const toolsFor = (caller: Caller) => ALL_TOOLS.filter((tool) => !tool.adminOnly || seesWholeBusiness(caller));
+
 // The instruction sheet the clerk hands to ChatGPT (a briefing for a new helper).
 // It says: read-only, money in PKR, Pakistan dates, where to start, mention warnings, format money nicely.
 // ${config.CURRENCY} and ${config.BUSINESS_TIMEZONE} are filled in from .env.
@@ -51,7 +57,8 @@ These tools read the signed-in user's own business data. They are read-only: the
 - Sales tools (list_sales_invoices, get_sales_summary) count invoices. Accounting reports (get_profit_and_loss,
   get_balance_sheet, get_trial_balance, get_account_ledger) use journal entries. The two can differ; say which one you used.
 - If a result contains "warning", tell the user about it in plain words.
-- Present money with thousands separators and the currency. Keep invoice numbers exactly as returned.`;
+- Present money with thousands separators and the currency. Keep invoice numbers exactly as returned.
+- If a result contains "scope", the figures cover only the user's own records (their role is not admin): say so.`;
 
 /**
  * Opens the counter for one customer (`caller`). 
@@ -65,8 +72,9 @@ export function buildServer(caller: Caller): McpServer {
     { instructions: INSTRUCTIONS },
   );
 
-  // Step 2: put all 16 questions on his counter, each read-only and locked to this customer's business
-  for (const tool of ALL_TOOLS) registerReadTool(server, caller, tool);
+  // Step 2: put the questions this customer may ask on his counter (all 16 for an admin), each read-only
+  // and locked to this customer's business (and, for non-admins, to their own records)
+  for (const tool of toolsFor(caller)) registerReadTool(server, caller, tool);
 
   // Step 3: hand the ready clerk back to app.ts, which lets him answer the question
   return server;

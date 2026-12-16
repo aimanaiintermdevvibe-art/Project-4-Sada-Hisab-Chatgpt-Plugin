@@ -22,6 +22,8 @@ import type { Caller } from "../auth/caller.js";
 import { SCOPE_READ } from "../auth/scopes.js";
 // withTenant = the locked drawer that opens only one business's records; TenantDb = the key to that drawer
 import { withTenant, type TenantDb } from "../db/tenant.js";
+// Who may see what, by role: admins see the whole business, other roles only their own records
+import { seesWholeBusiness } from "./access.js";
 
 // A "polite" error: its message is safe to show the customer (e.g. "Invoice not found").
 export class ToolError extends Error {}
@@ -36,6 +38,9 @@ export interface ReadToolSpec<S extends z.ZodRawShape> {
   description: string;
   // Details the customer must give, e.g. from date and to date
   input: S;
+  // Business-wide figures (e.g. profit and loss): only an ADMIN may ask this question (see access.ts).
+  // Other roles are not even offered it, and it refuses to run for them.
+  adminOnly?: boolean;
   // The actual work: go to the drawer and fetch the records.
   // It receives: args = the customer's details (already checked), db = the drawer key, caller = who is asking.
   // It gives back the answer when done (Promise = "I'll reply when finished").
@@ -89,6 +94,15 @@ export async function runReadTool(
 ): Promise<CallToolResult> {
   // Start the stopwatch (to note how long the answer took)
   const started = Date.now();
+
+  // An admins-only question asked by another role: refuse politely (a second safety net; it is not offered to them).
+  if (spec.adminOnly && !seesWholeBusiness(caller)) {
+    log(spec.name, caller, started, "not_allowed");
+    return {
+      isError: true,
+      content: [{ type: "text", text: `Only an admin can see this business-wide report. ${caller.fullName} is a ${caller.role}.` }],
+    };
+  }
 
   // "try" = do the work; if anything breaks, jump to "catch" below
   try {

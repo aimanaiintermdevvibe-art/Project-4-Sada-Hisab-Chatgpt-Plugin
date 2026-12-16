@@ -2,6 +2,7 @@ import { z } from "zod";
 import { containsPattern, Params } from "../db/tenant.js";
 import { dateRangeConditions, localDate, localDateTime, localTs, todayLocal, yearStartLocal } from "../db/time.js";
 import { checkRange, currency, fromDate, limit, offset, resolveInvoiceNumber, round2, toDate } from "./common.js";
+import { onlyOwn, scopeNote } from "./access.js";
 import { defineTool, ToolError } from "./framework.js";
 
 const INVOICE_STATUSES = ["COMPLETE", "DRAFT", "CANCELLED", "FAILED", "ALL"] as const;
@@ -41,10 +42,10 @@ const listSalesInvoices = defineTool({
     limit: limit(20, 100),
     offset,
   },
-  async run(args, db) {
+  async run(args, db, caller) {
     checkRange(args.from, args.to);
     const p = new Params();
-    const where = [`i."tenantId" = $1`, `NOT i."isDeleted"`];
+    const where = [`i."tenantId" = $1`, `NOT i."isDeleted"`, ...onlyOwn(caller, 'i."userId"', (v) => p.add(v))];
     if (args.status !== "ALL") where.push(`i.status = ${p.add(args.status)}::"InvoiceStatus"`);
     where.push(...dateRangeConditions('i."createdAt"', (v) => p.add(v), args.from, args.to));
     if (args.customer) where.push(`${CUSTOMER_NAME} ILIKE ${p.add(containsPattern(args.customer))}`);
@@ -81,6 +82,7 @@ const listSalesInvoices = defineTool({
 
     return {
       currency: currency(),
+      ...scopeNote(caller),
       filters: { from: args.from ?? null, to: args.to ?? null, status: args.status },
       totals: totals && {
         invoices: totals.count,
@@ -107,8 +109,11 @@ const getSalesInvoice = defineTool({
   input: {
     invoice_number: z.string().trim().min(1).max(60).describe("The invoice number, or a unique part of it."),
   },
-  async run(args, db) {
-    const invoiceNumber = await resolveInvoiceNumber(db, "sales", args.invoice_number);
+  async run(args, db, caller) {
+    const invoiceNumber = await resolveInvoiceNumber(db, "sales", args.invoice_number, caller);
+    const p = new Params();
+    const number = p.add(invoiceNumber);
+    const own = onlyOwn(caller, 'i."userId"', (v) => p.add(v)).map((c) => ` AND ${c}`).join("");
     const [inv] = await db.query<Record<string, unknown> & { id: string }>(
       `SELECT i.id, i."invoiceNumber", ${localDateTime('i."createdAt"')} AS date, ${CUSTOMER_NAME} AS customer,
               b."ntnCnic" AS "customerNtnCnic", b.address AS "customerAddress", (i."walkInCustomerId" IS NOT NULL) AS "walkIn",
@@ -119,9 +124,9 @@ const getSalesInvoice = defineTool({
               EXISTS (SELECT 1 FROM "JournalEntry" je WHERE je."tenantId" = $1 AND je."refType" = 'S' AND je."refId" = i.id) AS "postedToAccounts"
        ${FROM_INVOICE}
        LEFT JOIN "User" u ON u.id = i."userId" AND u."tenantId" = $1
-       WHERE i."tenantId" = $1 AND i."invoiceNumber" = $2 AND NOT i."isDeleted"
+       WHERE i."tenantId" = $1 AND i."invoiceNumber" = ${number} AND NOT i."isDeleted"${own}
        ORDER BY i."createdAt" DESC LIMIT 1`,
-      [invoiceNumber],
+      p.values,
     );
     if (!inv) throw new ToolError(`No sales invoice numbered ${invoiceNumber} was found.`);
     const { id, ...invoice } = inv;
@@ -171,13 +176,13 @@ const getSalesSummary = defineTool({
     group_by: z.enum(GROUPINGS).default("month"),
     limit: limit(31, 100),
   },
-  async run(args, db) {
+  async run(args, db, caller) {
     const from = args.from ?? yearStartLocal();
     const to = args.to ?? todayLocal();
     checkRange(from, to);
 
     const p = new Params();
-    const where = [`i."tenantId" = $1`, `NOT i."isDeleted"`, `i.status = 'COMPLETE'`];
+    const where = [`i."tenantId" = $1`, `NOT i."isDeleted"`, `i.status = 'COMPLETE'`, ...onlyOwn(caller, 'i."userId"', (v) => p.add(v))];
     where.push(...dateRangeConditions('i."createdAt"', (v) => p.add(v), from, to));
     const whereSql = where.join(" AND ");
     const limitP = p.add(args.limit);
@@ -223,7 +228,11 @@ const getSalesSummary = defineTool({
     }
 
     const tp = new Params();
-    const tWhere = [`i."tenantId" = $1`, `NOT i."isDeleted"`, `i.status = 'COMPLETE'`, ...dateRangeConditions('i."createdAt"', (v) => tp.add(v), from, to)];
+    const tWhere = [
+      `i."tenantId" = $1`, `NOT i."isDeleted"`, `i.status = 'COMPLETE'`,
+      ...onlyOwn(caller, 'i."userId"', (v) => tp.add(v)),
+      ...dateRangeConditions('i."createdAt"', (v) => tp.add(v), from, to),
+    ];
     const [totals] = await db.query<{ invoices: number; gross: number; discount: number; tax: number; net: number; customers: number }>(
       `SELECT count(*) AS invoices, COALESCE(sum(i."grossAmount"), 0) AS gross,
               COALESCE(sum(COALESCE(i.discount, 0) + COALESCE(i."extraDiscount", 0)), 0) AS discount,
@@ -234,7 +243,11 @@ const getSalesSummary = defineTool({
     );
 
     const rp = new Params();
-    const rWhere = [`r."tenantId" = $1`, `NOT r."isDeleted"`, ...dateRangeConditions('r."createdAt"', (v) => rp.add(v), from, to)];
+    const rWhere = [
+      `r."tenantId" = $1`, `NOT r."isDeleted"`,
+      ...onlyOwn(caller, 'r."userId"', (v) => rp.add(v)),
+      ...dateRangeConditions('r."createdAt"', (v) => rp.add(v), from, to),
+    ];
     const [returns] = await db.query<{ count: number; amount: number }>(
       `SELECT count(*) AS count, COALESCE(sum(r."netAmount"), 0) AS amount FROM "SaleReturn" r WHERE ${rWhere.join(" AND ")}`,
       rp.values,
@@ -245,6 +258,7 @@ const getSalesSummary = defineTool({
     return {
       period: { from, to },
       currency: currency(),
+      ...scopeNote(caller),
       groupBy: args.group_by,
       totals: {
         invoices: totals?.invoices ?? 0,

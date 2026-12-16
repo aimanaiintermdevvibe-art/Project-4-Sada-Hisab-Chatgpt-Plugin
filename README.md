@@ -22,6 +22,21 @@ ChatGPT ──HTTPS / MCP──▶ this server (Node + TypeScript) ──read-on
    password hashes, FBR API/terminal tokens or internal logs, and has a 15-second query limit.
 4. Tests prove it: each tool returns exactly its own tenant's rows, and opening another tenant's invoice fails.
 
+## Who sees what (role and branch)
+
+On every request the user's **role** and **branch** are read from the database ([src/auth/caller.ts](src/auth/caller.ts));
+a branch that does not belong to the user's business is refused. The rules ([src/tools/access.ts](src/tools/access.ts))
+are applied inside each tool's SQL, not left to the AI:
+
+| Role | Sees |
+|---|---|
+| `ADMIN` | the whole business: all 16 tools |
+| `MANAGER`, `CASHIER` | only the records **they created** (`userId`): sales invoices and returns, purchases, expenses, outstanding invoices, customer and vendor totals. Products and stock are shared. |
+| Business-wide accounting (`list_accounts`, `get_account_ledger`, `get_cash_and_bank_balances`, `get_trial_balance`, `get_profit_and_loss`, `get_balance_sheet`) | admins only: not offered to other roles, and refused if called |
+
+For non-admins, results carry a `scope` note so the AI says the figures are the user's own
+([tests/roles.test.ts](tests/roles.test.ts) checks every rule against the database).
+
 ## Setup
 
 Requires PostgreSQL 17 and Node 22+.
@@ -30,7 +45,7 @@ Requires PostgreSQL 17 and Node 22+.
 copy .env.example .env          # then fill in the empty values (see Settings below)
 npm install
 npm run db:setup -- -BackupPath C:\path\to\sh_db.backup   # only for a NEW database (see below)
-npm test                         # 165 tests against the restored database (incl. the full OAuth flow and the chat page)
+npm test                         # 180 tests against the restored database (incl. the full OAuth flow and the chat page)
 npm run dev                      # http://localhost:3000, MCP endpoint /mcp (sign-in required)
 ```
 
@@ -236,4 +251,4 @@ docs/data-notes.md         data issues found in sh_db, for DevVibe
 4. Write tools (create invoice, record expense) with user confirmation, after DevVibe sign-off.
 5. Deploy (HTTPS host, secrets, CI) and submit to the ChatGPT app directory.
 
-Open questions for DevVibe: should cashiers see financial reports? Should users with a branch see only that branch?
+Decided: non-admins see only their own records and no business-wide reports (see "Who sees what").

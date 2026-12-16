@@ -12,9 +12,10 @@
 import { z } from "zod";
 import type { Caller } from "../auth/caller.js";
 import { config, type AiSettings } from "../config.js";
-import { withTenant } from "../db/tenant.js";
+import { Params, withTenant } from "../db/tenant.js";
 import { localDate, todayLocal } from "../db/time.js";
-import { ALL_TOOLS, INSTRUCTIONS } from "../server.js";
+import { ALL_TOOLS, INSTRUCTIONS, toolsFor } from "../server.js";
+import { accessSummary, onlyOwn, seesWholeBusiness } from "../tools/access.js";
 import { runReadTool } from "../tools/framework.js";
 import { AiError, chatCompletion, type ChatMessage, type ToolCall, type ToolDefinition } from "./ai-client.js";
 
@@ -71,6 +72,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = ALL_TOOLS.map((tool) => {
   };
 });
 
+/** The menu for this user: all 16 for an admin; other roles do not get the admins-only reports. */
+const definitionsFor = (caller: Caller): ToolDefinition[] => {
+  const allowed = new Set(toolsFor(caller).map((t) => t.name));
+  return TOOL_DEFINITIONS.filter((d) => allowed.has(d.function.name));
+};
+
 // ---------- The briefing ----------
 
 interface Coverage {
@@ -80,14 +87,20 @@ interface Coverage {
   booksTo: string | null;
 }
 
-/** Which dates have data for this business, so the AI picks sensible periods without an extra call. */
+/**
+ * Which dates have data, so the AI picks sensible periods without an extra call. For non-admins: only the
+ * invoices they created (and no accounting dates: the books are for admins).
+ */
 async function dataCoverage(caller: Caller): Promise<Coverage> {
+  const p = new Params();
+  const own = onlyOwn(caller, '"userId"', (v) => p.add(v)).map((c) => ` AND ${c}`).join("");
   const [row] = await withTenant(caller.tenantId, (db) =>
     db.query<Coverage>(
-      `SELECT (SELECT min(${localDate('"createdAt"')}) FROM "Invoice" WHERE "tenantId" = $1 AND NOT "isDeleted") AS "salesFrom",
-              (SELECT max(${localDate('"createdAt"')}) FROM "Invoice" WHERE "tenantId" = $1 AND NOT "isDeleted") AS "salesTo",
+      `SELECT (SELECT min(${localDate('"createdAt"')}) FROM "Invoice" WHERE "tenantId" = $1 AND NOT "isDeleted"${own}) AS "salesFrom",
+              (SELECT max(${localDate('"createdAt"')}) FROM "Invoice" WHERE "tenantId" = $1 AND NOT "isDeleted"${own}) AS "salesTo",
               (SELECT min(${localDate('"postedAt"')}) FROM "JournalEntry" WHERE "tenantId" = $1) AS "booksFrom",
               (SELECT max(${localDate('"postedAt"')}) FROM "JournalEntry" WHERE "tenantId" = $1) AS "booksTo"`,
+      p.values,
     ),
   );
   return row ?? { salesFrom: null, salesTo: null, booksFrom: null, booksTo: null };
@@ -130,10 +143,14 @@ ${FENCE}
 
 async function briefing(caller: Caller): Promise<string> {
   const c = await dataCoverage(caller);
+  const admin = seesWholeBusiness(caller);
   return `You are the Saada Hisaab assistant, a chat helper inside Saada Hisaab.
-You are talking to ${caller.fullName} (${caller.role}) of the business "${caller.businessName}".
+You are talking to ${caller.fullName} (${caller.role}) of the business "${caller.businessName}"${caller.branchName ? `, branch "${caller.branchName}"` : ""}.
+${accessSummary(caller)}
 Today is ${todayLocal()} (${config.BUSINESS_TIMEZONE}).
-Sales invoices exist from ${span(c.salesFrom, c.salesTo)}. Accounting entries exist from ${span(c.booksFrom, c.booksTo)}.
+${admin ? "Sales invoices" : `Sales invoices created by ${caller.fullName}`} exist from ${span(c.salesFrom, c.salesTo)}.${
+    admin ? ` Accounting entries exist from ${span(c.booksFrom, c.booksTo)}.` : ""
+  }
 
 ${INSTRUCTIONS}
 
@@ -218,7 +235,7 @@ export async function answer(settings: AiSettings, caller: Caller, turns: ChatTu
   for (let round = 0; round < MAX_ROUNDS; round++) {
     if (events.signal?.aborted) throw new AiError("cancelled by the customer", "cancelled");
     let shown = false; // has text from this round been passed on?
-    const { message: reply, model } = await chatCompletion(ai, messages, TOOL_DEFINITIONS, {
+    const { message: reply, model } = await chatCompletion(ai, messages, definitionsFor(caller), {
       signal: events.signal,
       onText: (piece) => {
         shown = true;

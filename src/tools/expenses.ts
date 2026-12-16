@@ -2,6 +2,7 @@ import { z } from "zod";
 import { containsPattern, Params } from "../db/tenant.js";
 import { dateRangeConditions, localDate, todayLocal, yearStartLocal } from "../db/time.js";
 import { checkRange, currency, fromDate, limit, round2, toDate } from "./common.js";
+import { onlyOwn, scopeNote } from "./access.js";
 import { defineTool } from "./framework.js";
 
 const listExpenses = defineTool({
@@ -18,13 +19,17 @@ const listExpenses = defineTool({
     account: z.string().trim().min(1).max(100).optional().describe("Expense account name or code (partial match), e.g. rent."),
     limit: limit(50, 200),
   },
-  async run(args, db) {
+  async run(args, db, caller) {
     const from = args.from ?? yearStartLocal();
     const to = args.to ?? todayLocal();
     checkRange(from, to);
 
     const p = new Params();
-    const where = [`e."tenantId" = $1`, ...dateRangeConditions("e.date", (v) => p.add(v), from, to)];
+    const where = [
+      `e."tenantId" = $1`,
+      ...onlyOwn(caller, 'e."userId"', (v) => p.add(v)),
+      ...dateRangeConditions("e.date", (v) => p.add(v), from, to),
+    ];
     if (args.account) {
       const q = p.add(containsPattern(args.account));
       where.push(`EXISTS (SELECT 1 FROM "ExpenseLine" el JOIN "Account" a ON a.id = el."accountId" AND a."tenantId" = $1
@@ -62,6 +67,7 @@ const listExpenses = defineTool({
     return {
       period: { from, to },
       currency: currency(),
+      ...scopeNote(caller),
       count: expenses.length,
       total: round2(expenses.reduce((s, e) => s + Number(e.totalAmount), 0)),
       byAccount: [...byAccount.values()].sort((a, b) => b.amount - a.amount),
