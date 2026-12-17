@@ -169,3 +169,27 @@ describe("input handling", () => {
     expect(r.text).toMatch(/Several accounts match/);
   });
 });
+
+describe("products: when each one was added", () => {
+  it("sort=newest returns the last added product first, with its date", async () => {
+    const s = sessions[0]!;
+    const r = await s.call("search_products", { sort: "newest", include_disabled: true, limit: 1 });
+    expect(r.isError, r.text).toBe(false);
+    const { rows } = await pool.query<{ name: string }>(
+      `SELECT name FROM "Product" WHERE "tenantId" = $1 AND NOT "isDeleted" ORDER BY "createdAt" DESC, name LIMIT 1`,
+      [s.caller.tenantId],
+    );
+    expect(r.data.products[0].name).toBe(rows[0]!.name);
+    expect(r.data.products[0].addedOn).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  });
+
+  it("added_from / added_to keep only products added in those days", async () => {
+    const s = sessions[0]!;
+    const newest = (await s.call("search_products", { sort: "newest", include_disabled: true, limit: 1 })).data.products[0];
+    const day = newest.addedOn.slice(0, 10);
+    const r = await s.call("search_products", { added_from: day, added_to: day, include_disabled: true, limit: 100 });
+    expect(r.data.totalMatching).toBeGreaterThan(0);
+    for (const p of r.data.products) expect(p.addedOn.slice(0, 10)).toBe(day);
+    expect((await s.call("search_products", { added_from: "2026-05-01", added_to: "2026-04-01" })).isError).toBe(true);
+  });
+});
