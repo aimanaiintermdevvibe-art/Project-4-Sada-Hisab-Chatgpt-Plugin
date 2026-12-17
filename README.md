@@ -45,7 +45,7 @@ Requires PostgreSQL 17 and Node 22+.
 copy .env.example .env          # then fill in the empty values (see Settings below)
 npm install
 npm run db:setup -- -BackupPath C:\path\to\sh_db.backup   # only for a NEW database (see below)
-npm test                         # 180 tests against the restored database (incl. the full OAuth flow and the chat page)
+npm test                         # 203 tests against the restored database (incl. the full OAuth flow and the chat page)
 npm run dev                      # http://localhost:3000, MCP endpoint /mcp (sign-in required)
 ```
 
@@ -158,8 +158,11 @@ The POS server's endpoints (a POS token on every call, no other sign-in):
 
 | Endpoint | Answer |
 |---|---|
-| `POST {AI_SERVICE_URL}/api/agent/message` | one JSON reply `{ "reply": "<markdown>", "toolsUsed": [...] }` |
-| `POST {AI_SERVICE_URL}/api/agent/message/stream` | always streamed (Server-Sent Events): `status` `{tool}`, `delta` `{text}`, `reset`, `done` `{reply, toolsUsed}`, `error` `{error, status}` |
+| `POST {AI_SERVICE_URL}/api/agent/message` | one JSON reply `{ "reply": "<markdown>", "toolsUsed": [...], "suggestions": [...] }` |
+| `POST {AI_SERVICE_URL}/api/agent/message/stream` | always streamed (Server-Sent Events): `status` `{tool}`, `delta` `{text}`, `reset`, `done` `{reply, toolsUsed, suggestions}`, `error` `{error, status}` |
+
+`suggestions` = up to 3 follow-up questions, taken out of the answer text (they are never in `reply` or the streamed
+text). Show each as a button that sends its text as the next question ([src/chat/suggestions.ts](src/chat/suggestions.ts)).
 
 Body: the conversation so far, `{ "messages": [{ "role": "user", "content": "..." }, ...] }` (the last one is the
 question), or one question `{ "message": "...", "history": [...] }`. `POST /chat/api/message` also accepts a POS token

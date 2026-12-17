@@ -172,3 +172,11 @@ describe("blocks the AI wrote without backticks", () => {
     expect(fmt.render("I suggest you check the ledger.")).toBe("<p>I suggest you check the ledger.</p>");
   });
 });
+
+describe("one-line suggest blocks on our chat page", () => {
+  it('suggest ["...", "..."] on one line becomes buttons', () => {
+    const html = fmt.render('Here is your list.\nsuggest ["Check low stock items", "Show my sales summary by product"]');
+    expect(html).toContain('data-ask="Check low stock items"');
+    expect(html).not.toMatch(/>suggest/);
+  });
+});

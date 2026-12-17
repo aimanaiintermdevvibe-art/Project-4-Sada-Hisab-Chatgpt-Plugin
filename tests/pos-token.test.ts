@@ -21,6 +21,8 @@ let B: Caller;
 let aiServer: http.Server;
 let aiUrl = "";
 let aiRequests: any[] = [];
+/** What the fake AI answers (streamed in 5-character pieces). */
+let aiAnswer = "ok";
 let appServer: http.Server;
 let base = "";
 let handler: http.RequestListener = () => {};
@@ -37,7 +39,7 @@ const useApp = (options: Partial<AppOptions> = {}) => {
 
 beforeAll(async () => {
   [A, B] = [await resolveCallerByUsername(USER_A), await resolveCallerByUsername(USER_B)];
-  // A fake AI that always answers "ok" (streamed when asked to stream).
+  // A fake AI that answers aiAnswer ("ok" unless a test changes it), streamed in 5-character pieces when asked.
   aiServer = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c)).on("end", () => {
@@ -45,8 +47,9 @@ beforeAll(async () => {
       aiRequests.push(body);
       if (body.stream) {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        res.end(`data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "ok" } }] })}\n\ndata: [DONE]\n\n`);
-      } else res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }));
+        const pieces = aiAnswer.match(/[\s\S]{1,5}/g) ?? [];
+        res.end(pieces.map((content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`).join("") + "data: [DONE]\n\n");
+      } else res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ choices: [{ message: { role: "assistant", content: aiAnswer } }] }));
     });
   });
   await new Promise<void>((resolve) => aiServer.listen(0, "127.0.0.1", () => resolve()));
@@ -57,6 +60,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   aiRequests = [];
+  aiAnswer = "ok";
   useApp();
 });
 afterAll(async () => {
@@ -195,7 +199,7 @@ describe("POS API: /api/agent/message and /api/agent/message/stream", () => {
     const r = await post("/api/agent/message", question, `Bearer ${await posToken()}`);
     expect(r.res.status, r.text).toBe(200);
     expect(r.res.headers.get("content-type")).toContain("application/json");
-    expect(r.json).toEqual({ reply: "ok", toolsUsed: [] });
+    expect(r.json).toEqual({ reply: "ok", toolsUsed: [], suggestions: [] });
     expect(aiRequests[0].messages[0].content).toContain("Demo Account");
   });
 
@@ -204,7 +208,7 @@ describe("POS API: /api/agent/message and /api/agent/message/stream", () => {
     expect(r.res.status).toBe(200);
     expect(r.res.headers.get("content-type")).toContain("text/event-stream");
     expect(r.text).toContain("event: delta");
-    expect(r.text).toContain('event: done\ndata: {"reply":"ok","toolsUsed":[]}');
+    expect(r.text).toContain('event: done\ndata: {"reply":"ok","toolsUsed":[],"suggestions":[]}');
   });
 
   it("also accepts one question as { message, history }", async () => {
@@ -260,5 +264,52 @@ describe("POS API: /api/agent/message and /api/agent/message/stream", () => {
     const r = await post("/api/agent/message", question, `Bearer ${await posToken()}`);
     expect(r.res.status).toBe(503);
     expect(r.json.error).toContain("AI_API_KEY");
+  });
+});
+
+describe("POS API: follow-up questions come as a separate list (for buttons)", () => {
+  const F = "```";
+  const answerWith = (block: string) => `Here is your product list.\n\n| Product | Stock |\n|---|---:|\n| Body Spray | 46 |\n\n${block}`;
+  const forms: [string, string][] = [
+    ["with backticks", `${F}suggest\n["Check low stock items", "Show my sales summary by product"]\n${F}`],
+    ["on one line, no backticks", `suggest ["Check low stock items", "Show my sales summary by product"]`],
+    ["on its own line, no backticks", `suggest\n["Check low stock items", "Show my sales summary by product"]`],
+  ];
+  const call = async (path: string) => {
+    const res = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${await posToken()}` },
+      body: JSON.stringify({ message: "Show my product list" }),
+    });
+    return { res, text: await res.text() };
+  };
+
+  it.each(forms)("/api/agent/message, block %s", async (_name, block) => {
+    aiAnswer = answerWith(block);
+    const r = JSON.parse((await call("/api/agent/message")).text);
+    expect(r.suggestions).toEqual(["Check low stock items", "Show my sales summary by product"]);
+    expect(r.reply).not.toMatch(/suggest/i);
+    expect(r.reply).toContain("| Body Spray | 46 |");
+  });
+
+  it.each(forms)("/api/agent/message/stream, block %s: never streamed as text, sent in done", async (_name, block) => {
+    aiAnswer = answerWith(block);
+    const { text } = await call("/api/agent/message/stream");
+    const events = text.split("\n\n").filter((b) => b.startsWith("event: ")).map((b) => {
+      const [event, data] = b.split("\n");
+      return { event: event!.slice(7), data: JSON.parse(data!.slice(6)) };
+    });
+    const streamed = events.filter((e) => e.event === "delta").map((e) => e.data.text).join("");
+    expect(streamed).not.toMatch(/suggest/i);
+    expect(streamed).toContain("| Body Spray | 46 |");
+    const done = events.find((e) => e.event === "done")!.data;
+    expect(done.suggestions).toEqual(["Check low stock items", "Show my sales summary by product"]);
+    expect(done.reply.trim()).toBe(streamed.trim());
+  });
+
+  it("no block: suggestions is an empty list, the reply is unchanged", async () => {
+    aiAnswer = "I suggest you check the ledger.";
+    const r = JSON.parse((await call("/api/agent/message")).text);
+    expect(r).toEqual({ reply: "I suggest you check the ledger.", toolsUsed: [], suggestions: [] });
   });
 });

@@ -31,6 +31,7 @@ import { answer, type ChatTurn } from "./agent.js";
 import { AiError, type AiProblem } from "./ai-client.js";
 import { FORMAT_JS } from "./format.js";
 import { CHAT_JS, CHAT_PAGE } from "./page.js";
+import { splitSuggestions, SuggestionFilter } from "./suggestions.js";
 
 export interface ChatOptions {
   /** Our public address (e.g. https://saada-hisaab-mcp.onrender.com). Chat tickets are stamped with it. */
@@ -299,14 +300,23 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
   router.post("/api/message", sameSiteOnly, requireAsker, messageLimiter, (req, res) => respond(req, res, "auto"));
 
   // ---------- The POS server's API (/api/agent): a POS token on every call ----------
-  agent.post("/message", requirePosToken, messageLimiter, (req, res) => respond(req, res, "json"));
-  agent.post("/message/stream", requirePosToken, messageLimiter, (req, res) => respond(req, res, "stream"));
+  // The follow-up questions come as a separate "suggestions" list (the POS app shows them as buttons).
+  agent.post("/message", requirePosToken, messageLimiter, (req, res) => respond(req, res, "json", true));
+  agent.post("/message/stream", requirePosToken, messageLimiter, (req, res) => respond(req, res, "stream", true));
   agent.all(["/message", "/message/stream"], (_req, res) => {
     res.status(405).json({ error: "Use POST." });
   });
 
-  /** Answers one question: as one JSON reply, or streamed as Server-Sent Events. */
-  async function respond(req: Request, res: Response, mode: "auto" | "json" | "stream"): Promise<void> {
+  /**
+   * Answers one question: as one JSON reply, or streamed as Server-Sent Events.
+   * separateSuggestions: take the follow-up questions out of the text and send them as a "suggestions" list.
+   */
+  async function respond(req: Request, res: Response, mode: "auto" | "json" | "stream", separateSuggestions = false): Promise<void> {
+    const final = (reply: string) => {
+      if (!separateSuggestions) return { reply };
+      const { reply: text, suggestions } = splitSuggestions(reply);
+      return { reply: text, suggestions };
+    };
     const caller = res.locals.caller as Caller;
     const turns = questionTurns(req.body);
     if (turns.at(-1)?.role !== "user") {
@@ -336,7 +346,8 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
       try {
         const result = await answer(ai, caller, turns, { signal: stop.signal });
         finished(result, false);
-        res.json({ reply: result.reply, toolsUsed: result.toolsUsed });
+        const { reply, suggestions } = final(result.reply);
+        res.json({ reply, toolsUsed: result.toolsUsed, ...(suggestions ? { suggestions } : {}) });
       } catch (err) {
         const [status, message] = failed(err);
         if (!res.writableEnded) res.status(status).json({ error: message });
@@ -348,7 +359,7 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
     //   event: status  {"tool": "get_sales_summary"}   a tool is running
     //   event: delta   {"text": "Your sales..."}        the next piece of the answer
     //   event: reset   {}                              forget the text so far (not the answer after all)
-    //   event: done    {"reply": "...", "toolsUsed": [...]}   the whole answer
+    //   event: done    {"reply": "...", "toolsUsed": [...]}   the whole answer (+ "suggestions": [...] on /api/agent)
     //   event: error   {"error": "...", "status": 503}  what went wrong
     res.status(200).set({
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -363,15 +374,29 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
     const ping = setInterval(() => {
       if (!res.writableEnded) res.write(": ping\n\n");
     }, 15_000);
+    // With separate suggestions, the follow-up block is held back from the stream (it comes in "done").
+    let filter = new SuggestionFilter();
+    const pass = (text: string) => {
+      const shown = separateSuggestions ? filter.push(text) : text;
+      if (shown) send("delta", { text: shown });
+    };
     try {
       const result = await answer(ai, caller, turns, {
         signal: stop.signal,
-        onText: (text) => send("delta", { text }),
-        onRestart: () => send("reset", {}),
+        onText: pass,
+        onRestart: () => {
+          filter = new SuggestionFilter();
+          send("reset", {});
+        },
         onTool: (tool) => send("status", { tool }),
       });
       finished(result, true);
-      send("done", { reply: result.reply, toolsUsed: result.toolsUsed });
+      if (separateSuggestions) {
+        const tail = filter.end();
+        if (tail) send("delta", { text: tail });
+      }
+      const { reply, suggestions } = final(result.reply);
+      send("done", { reply, toolsUsed: result.toolsUsed, ...(suggestions ? { suggestions } : {}) });
     } catch (err) {
       const [status, message] = failed(err);
       send("error", { error: message, status });

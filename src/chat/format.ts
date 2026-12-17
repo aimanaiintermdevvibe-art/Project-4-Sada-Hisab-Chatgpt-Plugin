@@ -258,6 +258,7 @@ export const FORMAT_JS = String.raw`(() => {
   // ---------- Markdown ----------
   const FENCE = /^\s*\x60{3,}\s*([\w-]*)\s*$/;
   const BARE = /^\s*(kpi|chart|suggest)\s*$/i;
+  const BARE_INLINE = /^\s*(suggest)(?:ions)?\s*:?\s*(\[.*\])\s*$/i; // suggest ["...", "..."] on one line
   const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
   const QUOTE = /^\s*>\s?/;
   const WARN = /^\s*(⚠|\*\*\s*(data\s+)?warning|warning\b)/i;
@@ -266,7 +267,7 @@ export const FORMAT_JS = String.raw`(() => {
   const HEADING = /^\s*#{1,6}\s+/;
   const isRow = (l) => /^\s*\|.*\|\s*$/.test(l);
   const isSeparator = (l) => /^[\s|:-]+$/.test(l) && l.indexOf("-") !== -1;
-  const isPlain = (l) => l.trim() !== "" && !FENCE.test(l) && !BARE.test(l) && !RULE.test(l) && !QUOTE.test(l) && !isRow(l) &&
+  const isPlain = (l) => l.trim() !== "" && !FENCE.test(l) && !BARE.test(l) && !BARE_INLINE.test(l) && !RULE.test(l) && !QUOTE.test(l) && !isRow(l) &&
     !BULLET.test(l) && !NUMBER.test(l) && !HEADING.test(l);
   const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
 
@@ -314,6 +315,9 @@ export const FORMAT_JS = String.raw`(() => {
         const body = take((l) => !/^\s*\x60{3,}\s*$/.test(l));
         i++; // the closing fence
         out.push(block(fence[1].toLowerCase(), body.join("\n")));
+      } else if (BARE_INLINE.test(line) && parseJson(BARE_INLINE.exec(line)[2]) !== undefined) {
+        out.push(block("suggest", BARE_INLINE.exec(line)[2]));
+        i++;
       } else if (BARE.test(line) && i + 1 < lines.length && /^\s*[[{]/.test(lines[i + 1])) {
         // The AI sometimes forgets the backticks: "suggest" on its own line, then the JSON.
         const lang = line.trim().toLowerCase();
