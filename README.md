@@ -191,6 +191,15 @@ tools make while answering that one question ([src/pos/data-api.ts](src/pos/data
 for that question only. It is never saved, logged or shown to the AI. The address comes only from `POS_API_URL`;
 redirects are refused.
 
+**The adapter** ([src/pos/adapter.ts](src/pos/adapter.ts)) sits between the POS and the report tools. The tools never
+read a raw POS answer; they get only the adapter's clean data:
+- only the fields the reports use are kept; ids, flags, references and any other fields are dropped;
+- amounts sent as text become numbers, times become local time, journal codes become words (`CRV` = Cash receipt
+  voucher);
+- an answer of the wrong shape (e.g. a missing `netProfit`) becomes "data unavailable" for the AI, and the reason goes
+  into the diary;
+- account ids are used only to link rows (the banks under 10103) and never reach the AI.
+
 Which tools use what:
 - **POS APIs: the 6 report tools.** Their figures follow accounting rules, so they must match the POS reports:
   profit and loss, balance sheet, trial balance, cash and bank balances, account ledger, chart of accounts.
@@ -272,6 +281,7 @@ src/app.ts                 Express app: every endpoint and check, one MCP server
 src/server.ts              MCP server: instructions for ChatGPT + tool registration
 src/chat/                  our own chat page /chat: sign-in, AI provider call, tool loop
 src/pos/data-api.ts        the POS data API client (data token, refusals, retry)
+src/pos/adapter.ts         cleans every POS answer before the report tools see it
 src/auth/caller.ts         who is calling -> tenant
 src/db/                    pool, tenant guard (withTenant), time-zone helpers
 src/tools/                 the tools, grouped by area (`run` = SQL; the reports also have `api` = the POS data API)

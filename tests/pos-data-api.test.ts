@@ -10,6 +10,7 @@ import { DevPasswordLogin } from "../src/auth/login.js";
 import { DATA_ACCESS_EXPIRED_REPLY } from "../src/chat/agent.js";
 import { pool } from "../src/db/pool.js";
 import { todayLocal, yearStartLocal } from "../src/db/time.js";
+import { PosReports } from "../src/pos/adapter.js";
 import { EXPIRED_MESSAGE, PosApiError, PosDataApi } from "../src/pos/data-api.js";
 import { ALL_TOOLS } from "../src/server.js";
 import { runReadTool } from "../src/tools/framework.js";
@@ -129,7 +130,7 @@ const api = () => new PosDataApi(posUrl, DATA_TOKEN, { retryAfterMs: 10, timeout
 async function run(name: string, args: Record<string, unknown> = {}, caller: Caller = admin) {
   const spec = ALL_TOOLS.find((t) => t.name === name);
   if (!spec) throw new Error(`no tool ${name}`);
-  const r = await runReadTool(spec, caller, z.object(spec.input).parse(args), api());
+  const r = await runReadTool(spec, caller, z.object(spec.input).parse(args), new PosReports(api()));
   const text = r.content.map((c) => (c.type === "text" ? c.text : "")).join("");
   return { isError: Boolean(r.isError), text, data: r.structuredContent as any };
 }
@@ -218,6 +219,77 @@ describe("the POS data API client", () => {
 });
 
 // =====================================================================================================
+describe("the adapter: the AI gets only clean data, never the POS's raw answer", () => {
+  // A raw POS answer with everything a database record carries: ids, tenant, flags, timestamps, nested objects.
+  const RAW_EXTRAS = {
+    tenantId: "TENANT-SECRET-ID",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedById: "USER-INTERNAL-ID",
+    meta: { internalFlag: true, note: "INTERNAL-NOTE" },
+  };
+
+  it("profit and loss: only code, name, amount (and heading) per row; ids, flags and extra fields dropped", async () => {
+    posReplies["POST /report/profit-loss"] = ok({
+      ...RAW_EXTRAS,
+      income: [{ id: "ACC-ID-1", parentId: "ACC-ID-0", code: "30101", name: "Sales", type: "INCOME", nature: "CREDIT", isLedger: true, balance: "1000.50", ...RAW_EXTRAS }],
+      expenses: [],
+      totalIncome: "1000.50",
+      totalExpense: 0,
+      netProfit: "1000.50",
+    });
+    const r = await run("get_profit_and_loss", { from: "2026-12-01", to: "2026-12-18" });
+    expect(r.data.income).toEqual([{ code: "30101", name: "Sales", amount: 1000.5 }]);
+    expect(r.data).toMatchObject({ totalIncome: 1000.5, netProfit: 1000.5 }); // text amounts become numbers
+    for (const hidden of ["ACC-ID", "TENANT-SECRET-ID", "USER-INTERNAL-ID", "INTERNAL-NOTE", "internalFlag", "isLedger", "parentId", "nature"]) {
+      expect(r.text).not.toContain(hidden);
+    }
+  });
+
+  it("ledger: user, branch and reference ids are dropped; journal codes become words; times local", async () => {
+    posReplies["GET /account/search"] = ok({ accounts: [{ id: "cash", code: "10101", name: "Cash", nature: "DEBIT", ...RAW_EXTRAS }] });
+    posReplies["POST /account/ledger/cash"] = ok({
+      ...RAW_EXTRAS,
+      accountCode: "10101",
+      accountName: "Cash",
+      openingBalance: "100",
+      entries: [{ date: "2026-12-01T05:00:00.000Z", refId: "REF-ID-9", refType: "CRV", narration: "Received", debit: "50", credit: 0, balance: 150, branch: "Main", branchId: "BRANCH-ID-1", userId: "USER-ID-1", user: "Ali", ...RAW_EXTRAS }],
+      totalDebit: 150,
+      totalCredit: 0,
+      closingBalance: "150",
+    });
+    const r = await run("get_account_ledger", { account: "10101", from: "2026-12-01", to: "2026-12-18" });
+    expect(r.isError, r.text).toBe(false);
+    expect(r.data.lines).toEqual([{ date: expect.stringMatching(/^2026-12-01 \d\d:\d\d$/), type: "Cash receipt voucher", narration: "Received", debit: 50, credit: 0, balance: 150, branch: "Main", by: "Ali" }]);
+    for (const hidden of ["REF-ID-9", "BRANCH-ID-1", "USER-ID-1", "TENANT-SECRET-ID", "INTERNAL-NOTE"]) expect(r.text).not.toContain(hidden);
+  });
+
+  it("cash and bank: account ids are used only to find the banks, and never reach the AI", async () => {
+    posReplies["POST /report/trial-balance"] = ok([
+      { id: "BANKS-ID", parentId: null, code: "10103", name: "Banks", isLedger: false, balance: 100, balanceType: "DEBIT", ...RAW_EXTRAS },
+      { id: "MEEZAN-ID", parentId: "BANKS-ID", code: "1010301", name: "Meezan Bank", isLedger: true, balance: "100", balanceType: "DEBIT", ...RAW_EXTRAS },
+    ]);
+    const r = await run("get_cash_and_bank_balances");
+    expect(r.data.banks).toEqual([{ code: "1010301", name: "Meezan Bank", balance: 100 }]);
+    expect(r.text).not.toMatch(/BANKS-ID|MEEZAN-ID|TENANT-SECRET-ID/);
+  });
+
+  it.each([
+    ["a figure that is not a number", { income: [], expenses: [], totalIncome: "abc", totalExpense: 0, netProfit: 0 }, /totalIncome/],
+    ["rows that are not a list", { income: "oops", expenses: [], totalIncome: 0, totalExpense: 0, netProfit: 0 }, /income/],
+    ["a row without a code", { income: [{ name: "Sales", balance: 1 }], expenses: [], totalIncome: 1, totalExpense: 0, netProfit: 1 }, /income\.0\.code/],
+    ["no data at all", null, /\(answer\)/],
+  ])("an answer of the wrong shape (%s) = data unavailable, the reason in our diary", async (_name, data, where) => {
+    posReplies["POST /report/profit-loss"] = ok(data);
+    const r = await run("get_profit_and_loss");
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/unavailable; never guess/);
+    const err = await new PosReports(api()).profitAndLoss("2026-12-01", "2026-12-18").catch((e) => e);
+    expect(err).toBeInstanceOf(PosApiError);
+    expect(err.detail).toMatch(where);
+  });
+});
+
+// =====================================================================================================
 describe("reports through the POS", () => {
   it("profit and loss: the POS's totals as given, rows converted, headings marked, zero rows left out", async () => {
     posReplies["POST /report/profit-loss"] = ok({
@@ -252,7 +324,9 @@ describe("reports through the POS", () => {
     posReplies["POST /report/profit-loss"] = ok({ income: [], expenses: [], totalIncome: 10, totalExpense: 5 });
     const r = await run("get_profit_and_loss");
     expect(r.isError).toBe(true);
-    expect(r.text).toMatch(/did not include netProfit.*never guess/);
+    expect(r.text).toMatch(/unavailable; never guess/);
+    const err = await new PosReports(api()).profitAndLoss("2026-12-01", "2026-12-18").catch((e) => e);
+    expect(err.detail).toMatch(/unexpected profit and loss answer: netProfit/); // for our diary
   });
 
   it("balance sheet: totals as given (equity includes retained earnings)", async () => {

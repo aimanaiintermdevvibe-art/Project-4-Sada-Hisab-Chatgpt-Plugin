@@ -8,8 +8,8 @@ import {
   type AccountType,
 } from "./accounting-data.js";
 import { checkRange, currency, fromDate, round2, toDate } from "./common.js";
+import { debitSide, forAi, POS_BASIS } from "../pos/adapter.js";
 import { defineTool } from "./framework.js";
-import { debitSide, figure, num, POS_BASIS, type PosReportAccount } from "./pos-helpers.js";
 
 const JOURNAL_BASIS =
   "Built from posted journal entries (the accounting books). Invoice-based figures from get_sales_summary " +
@@ -18,13 +18,6 @@ const JOURNAL_BASIS =
 const HEADINGS_NOTE =
   "Rows with heading: true are group headings whose amount already includes the accounts listed under them: " +
   "never add them to those accounts.";
-
-/** A POS report's account rows for the AI: accounts with an amount, group headings marked. */
-function reportRows(rows: PosReportAccount[] | undefined) {
-  return (rows ?? [])
-    .filter((r) => (num(r.balance) ?? 0) !== 0)
-    .map((r) => ({ code: r.code, name: r.name, amount: num(r.balance), ...(r.isLedger === false ? { heading: true } : {}) }));
-}
 
 interface Line {
   code: string;
@@ -94,7 +87,7 @@ const getTrialBalance = defineTool({
   // the totals add up the posting accounts only (headings already include them).
   async api(args, pos) {
     const asOf = args.as_of ?? todayLocal();
-    const rows = (await pos.post<PosReportAccount[]>("/report/trial-balance", { date: asOf })) ?? [];
+    const rows = await pos.trialBalance(asOf);
     const accounts = rows
       .map((r) => {
         const net = round2(debitSide(r));
@@ -104,7 +97,7 @@ const getTrialBalance = defineTool({
           type: r.type,
           debit: net > 0 ? net : 0,
           credit: net < 0 ? -net : 0,
-          ...(r.isLedger === false ? { heading: true } : {}),
+          ...(r.heading ? { heading: true } : {}),
         };
       })
       .filter((r) => r.debit !== 0 || r.credit !== 0);
@@ -170,20 +163,16 @@ const getProfitAndLoss = defineTool({
     const from = args.from ?? yearStartLocal();
     const to = args.to ?? todayLocal();
     checkRange(from, to);
-    const d = await pos.post<{ income?: PosReportAccount[]; expenses?: PosReportAccount[]; totalIncome?: number; totalExpense?: number; netProfit?: number }>(
-      "/report/profit-loss",
-      { dateFrom: from, dateTo: to },
-    );
-    const netProfit = figure(d?.netProfit, "netProfit");
+    const d = await pos.profitAndLoss(from, to);
     return {
       period: { from, to },
       currency: currency(),
-      income: reportRows(d?.income),
-      totalIncome: figure(d?.totalIncome, "totalIncome"),
-      expenses: reportRows(d?.expenses),
-      totalExpense: figure(d?.totalExpense, "totalExpense"),
-      netProfit,
-      result: netProfit < 0 ? "loss" : "profit",
+      income: forAi(d.income),
+      totalIncome: d.totalIncome,
+      expenses: forAi(d.expenses),
+      totalExpense: d.totalExpense,
+      netProfit: d.netProfit,
+      result: d.netProfit < 0 ? "loss" : "profit",
       note: HEADINGS_NOTE,
       basis: POS_BASIS,
     };
@@ -239,30 +228,19 @@ const getBalanceSheet = defineTool({
   // POS: POST /report/balance-sheet. totalEquity already includes retainedEarnings.
   async api(args, pos) {
     const asOf = args.as_of ?? todayLocal();
-    const d = await pos.post<{
-      assets?: PosReportAccount[];
-      liabilities?: PosReportAccount[];
-      equity?: PosReportAccount[];
-      retainedEarnings?: number;
-      totalAssets?: number;
-      totalLiabilities?: number;
-      totalEquity?: number;
-    }>("/report/balance-sheet", { date: asOf });
-    const totalAssets = figure(d?.totalAssets, "totalAssets");
-    const totalLiabilities = figure(d?.totalLiabilities, "totalLiabilities");
-    const totalEquity = figure(d?.totalEquity, "totalEquity");
-    const liabilitiesAndEquity = round2(totalLiabilities + totalEquity);
-    const difference = round2(totalAssets - liabilitiesAndEquity);
+    const d = await pos.balanceSheet(asOf);
+    const liabilitiesAndEquity = round2(d.totalLiabilities + d.totalEquity);
+    const difference = round2(d.totalAssets - liabilitiesAndEquity);
     return {
       asOf,
       currency: currency(),
-      assets: reportRows(d?.assets),
-      liabilities: reportRows(d?.liabilities),
-      equity: reportRows(d?.equity),
-      retainedEarnings: num(d?.retainedEarnings),
-      totalAssets,
-      totalLiabilities,
-      totalEquity,
+      assets: forAi(d.assets),
+      liabilities: forAi(d.liabilities),
+      equity: forAi(d.equity),
+      retainedEarnings: d.retainedEarnings,
+      totalAssets: d.totalAssets,
+      totalLiabilities: d.totalLiabilities,
+      totalEquity: d.totalEquity,
       totalLiabilitiesAndEquity: liabilitiesAndEquity,
       difference,
       isBalanced: difference === 0,

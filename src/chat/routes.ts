@@ -31,6 +31,7 @@ import type { LoginVerifier } from "../auth/login.js";
 import { messagePage, sendPage } from "../auth/login-page.js";
 import type { ServiceTokenVerifier } from "../auth/service-token.js";
 import type { AiSettings } from "../config.js";
+import { PosReports } from "../pos/adapter.js";
 import { DATA_TOKEN_HEADER, isDataTokenShaped, PosDataApi } from "../pos/data-api.js";
 import { answer, type ChatTurn } from "./agent.js";
 import { AiError, type AiProblem } from "./ai-client.js";
@@ -293,7 +294,8 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
         res.status(400).json({ error: "The X-POS-Data-Token header is not a valid token." });
         return;
       }
-      if (o.posApiUrl) res.locals.pos = new PosDataApi(o.posApiUrl, dataToken);
+      // The tools get the translator (pos/adapter.ts) around the POS client: clean data only, never raw answers
+      if (o.posApiUrl) res.locals.pos = new PosReports(new PosDataApi(o.posApiUrl, dataToken));
       else log({ level: "warn", msg: "data token received, but POS_API_URL is not set: the tools use SQL" });
     }
     res.locals.caller = caller;
@@ -344,7 +346,7 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
 
     const started = Date.now();
     // The POS head office window for this question (only when the POS sent a data token), else undefined = SQL
-    const pos = res.locals.pos as PosDataApi | undefined;
+    const pos = res.locals.pos as PosReports | undefined;
     const diary = { msg: "chat", via: res.locals.via ?? "page", data: pos ? "pos_api" : "sql", tenant: caller.tenantId.slice(0, 8), provider: ai.provider };
     // The customer closed the page: stop asking the AI (saves free quota).
     const stop = new AbortController();

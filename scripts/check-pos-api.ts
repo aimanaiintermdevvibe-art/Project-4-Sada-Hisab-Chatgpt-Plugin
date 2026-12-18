@@ -14,6 +14,7 @@ import { z } from "zod";
 import type { Caller } from "../src/auth/caller.js";
 import { config } from "../src/config.js";
 import { todayLocal } from "../src/db/time.js";
+import { PosReports } from "../src/pos/adapter.js";
 import { PosApiError, PosDataApi } from "../src/pos/data-api.js";
 import { ALL_TOOLS } from "../src/server.js";
 
@@ -88,7 +89,8 @@ async function tools(): Promise<void> {
     if (!spec?.api) continue;
     const started = Date.now();
     try {
-      const result = await spec.api(z.object(spec.input).parse(input), pos, caller);
+      // Exactly what the AI would get: the POS answer cleaned by the adapter, then the tool's answer
+      const result = await spec.api(z.object(spec.input).parse(input), new PosReports(pos), caller);
       const text = JSON.stringify(result);
       console.log(`\nOK ${name} (${Date.now() - started} ms)\n  ${text.length > 600 ? `${text.slice(0, 600)} ...` : text}`);
     } catch (err) {

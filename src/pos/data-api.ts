@@ -49,7 +49,7 @@ export class PosApiError extends ToolError {
 
 export const EXPIRED_MESSAGE =
   "Access to the business data for this question has expired. Stop, and ask the user to send the question again.";
-const UNAVAILABLE_MESSAGE =
+export const UNAVAILABLE_MESSAGE =
   "The POS could not load this data right now. Tell the user the data is unavailable; never guess a figure.";
 /** Longest POS message passed on to the AI. */
 const MAX_MESSAGE = 300;

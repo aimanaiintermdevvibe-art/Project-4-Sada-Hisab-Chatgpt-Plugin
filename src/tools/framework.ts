@@ -24,8 +24,9 @@ import type { Caller } from "../auth/caller.js";
 import { SCOPE_READ } from "../auth/scopes.js";
 // withTenant = the locked drawer that opens only one business's records; TenantDb = the key to that drawer
 import { withTenant, type TenantDb } from "../db/tenant.js";
-// The POS head office window (used only when the POS sent a data token with the question)
-import type { PosApi, PosApiError } from "../pos/data-api.js";
+// The POS head office window, through its translator (used only when the POS sent a data token with the question)
+import type { PosReports } from "../pos/adapter.js";
+import type { PosApiError } from "../pos/data-api.js";
 // Who may see what, by role: admins see the whole business, other roles only their own records
 import { seesWholeBusiness } from "./access.js";
 
@@ -49,11 +50,12 @@ export interface ReadToolSpec<S extends z.ZodRawShape> {
   // It receives: args = the customer's details (already checked), db = the drawer key, caller = who is asking.
   // It gives back the answer when done (Promise = "I'll reply when finished").
   run: (args: z.infer<z.ZodObject<S>>, db: TenantDb, caller: Caller) => Promise<Record<string, unknown>>;
-  // The same work through the POS head office: ask the POS API, with the customer's own pass (pos).
+  // The same work through the POS head office: ask the POS reports, with the customer's own pass.
+  // `pos` is the translator (pos/adapter.ts): it hands over only clean data, never the POS's raw answers.
   // Only the reports have it (their figures follow accounting rules, so they must match the POS reports);
   // general searches and lists use `run`. Used only when the POS sent a data token with the question (its
   // chat). ChatGPT/Claude and our own chat page have no pass, so they always use `run`.
-  api?: (args: z.infer<z.ZodObject<S>>, pos: PosApi, caller: Caller) => Promise<Record<string, unknown>>;
+  api?: (args: z.infer<z.ZodObject<S>>, pos: PosReports, caller: Caller) => Promise<Record<string, unknown>>;
 }
 
 // Technical helper (safe to skip): while a question is being written, its form keeps every exact detail
@@ -101,7 +103,7 @@ export async function runReadTool(
   spec: ReadToolSpec<z.ZodRawShape>,
   caller: Caller,
   args: unknown,
-  pos?: PosApi,
+  pos?: PosReports,
 ): Promise<CallToolResult> {
   // Start the stopwatch (to note how long the answer took)
   const started = Date.now();

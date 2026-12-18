@@ -15,7 +15,7 @@ import type { Caller } from "../auth/caller.js";
 import { config, type AiSettings } from "../config.js";
 import { Params, withTenant } from "../db/tenant.js";
 import { localDate, todayLocal } from "../db/time.js";
-import type { PosApi } from "../pos/data-api.js";
+import type { PosReports } from "../pos/adapter.js";
 import { ALL_TOOLS, INSTRUCTIONS, toolsFor } from "../server.js";
 import { accessSummary, onlyOwn, seesWholeBusiness } from "../tools/access.js";
 import { runReadTool } from "../tools/framework.js";
@@ -173,8 +173,8 @@ ${FORMAT_RULES}`;
 
 // ---------- Running the tools the AI asks for ----------
 
-/** Runs one tool call for this customer and returns the text handed back to the AI. pos = the POS data API, if any. */
-async function runTool(caller: Caller, call: ToolCall, pos?: PosApi): Promise<string> {
+/** Runs one tool call for this customer and returns the text handed back to the AI. pos = the POS reports, if any. */
+async function runTool(caller: Caller, call: ToolCall, pos?: PosReports): Promise<string> {
   const spec = TOOL_BY_NAME.get(call.function?.name);
   if (!spec) return `Error: there is no tool named ${call.function?.name}.`;
 
@@ -228,7 +228,7 @@ export interface AnswerEvents {
 export const DATA_ACCESS_EXPIRED_REPLY = "Access to your business data for this question has expired. Please send your question again.";
 
 /**
- * Answers one question. pos = the POS data API with this question's data token (only for questions from the POS);
+ * Answers one question. pos = the POS reports with this question's data token (only for questions from the POS);
  * without it the tools read the database (SQL).
  */
 export async function answer(
@@ -236,7 +236,7 @@ export async function answer(
   caller: Caller,
   turns: ChatTurn[],
   events: AnswerEvents = {},
-  pos?: PosApi,
+  pos?: PosReports,
 ): Promise<ChatAnswer> {
   // For this one question: once a model has answered, keep using it (its thought signatures are in the conversation).
   let ai = settings;
