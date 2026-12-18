@@ -48,3 +48,7 @@ services:
       # Chat API for the Saada Hisaab POS server: the shared secret its chat tokens are signed with (32+ characters).
       - key: AI_SERVICE_SECRET
         sync: false
+      # The POS data API the report tools call when the POS sends X-POS-Data-Token (e.g. https://<POS API>/api/ai/data).
+      # Empty = every tool uses SQL.
+      - key: POS_API_URL
+        sync: false

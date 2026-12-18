@@ -41,10 +41,15 @@ describe("DATABASE_URL", () => {
 
 // Settings exactly as they come from a .env file: the server is started in a separate process with these values.
 
-function loadSettings(values: Record<string, string>): { PG_SSL: string; PORT: number } {
+function loadSettings(values: Record<string, string>): { PG_SSL: string; PORT: number; POS_API_URL?: string } {
   const out = execFileSync(
     process.execPath,
-    ["--import", "tsx", "-e", "import('./src/config.ts').then(({ config }) => console.log(JSON.stringify({ PG_SSL: config.PG_SSL, PORT: config.PORT })))"],
+    [
+      "--import",
+      "tsx",
+      "-e",
+      "import('./src/config.ts').then(({ config }) => console.log(JSON.stringify({ PG_SSL: config.PG_SSL, PORT: config.PORT, POS_API_URL: config.POS_API_URL })))",
+    ],
     { env: { ...process.env, ENV_FILE: "__none__", ...values }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
   return JSON.parse(out.trim().split("\n").at(-1)!);
@@ -70,5 +75,17 @@ describe("settings from .env", () => {
       message = String((err as { stderr?: string }).stderr);
     }
     expect(message).toContain("PG_SSL: use disable, require or verify");
+  });
+
+  it("POS_API_URL: empty = off (SQL); a trailing slash is removed; only http(s) addresses", () => {
+    expect(loadSettings({ POS_API_URL: "" }).POS_API_URL).toBeUndefined();
+    expect(loadSettings({ POS_API_URL: "https://pos.example.com/api/ai/data/" }).POS_API_URL).toBe("https://pos.example.com/api/ai/data");
+    let message = "";
+    try {
+      loadSettings({ POS_API_URL: "ftp://pos.example.com/api/ai/data" });
+    } catch (err) {
+      message = String((err as { stderr?: string }).stderr);
+    }
+    expect(message).toContain("POS_API_URL: must start with http:// or https://");
   });
 });

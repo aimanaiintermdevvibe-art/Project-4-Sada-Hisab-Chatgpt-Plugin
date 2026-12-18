@@ -51,3 +51,25 @@ export function todayLocal(): string {
 export function yearStartLocal(): string {
   return `${todayLocal().slice(0, 4)}-01-01`;
 }
+
+const LOCAL_PARTS = new Intl.DateTimeFormat("en-CA", {
+  timeZone: config.BUSINESS_TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/**
+ * A time sent by the POS API (UTC, e.g. "2026-12-18T09:30:00.000Z") as local date-time text, "2026-12-18 14:30",
+ * the same form the SQL tools return. Missing = null; text that is not a time is returned unchanged.
+ */
+export function localDateTimeOf(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  const d = new Date(String(value));
+  if (Number.isNaN(d.getTime())) return String(value);
+  const p = Object.fromEntries(LOCAL_PARTS.formatToParts(d).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+}

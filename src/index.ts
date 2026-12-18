@@ -55,6 +55,16 @@ async function main(): Promise<void> {
       }`,
     );
     console.error(
+      `  POS data API: ${
+        config.POS_API_URL
+          ? `on, ${config.POS_API_URL} (report tools, for questions with an X-POS-Data-Token; the rest use SQL)`
+          : "off (set POS_API_URL): every tool uses SQL"
+      }`,
+    );
+    if (config.POS_API_URL?.startsWith("http://") && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test(config.POS_API_URL)) {
+      console.error("WARNING: POS_API_URL is not https: data tokens and business data travel unencrypted.");
+    }
+    console.error(
       `  Database: ${config.PG_HOST}/${config.DB_NAME} (ssl: ${config.PG_SSL})${config.DATABASE_URL ? " from DATABASE_URL" : ""}`,
     );
     console.error(`  Allowed hosts: ${config.ALLOWED_HOSTS.join(", ")}`);

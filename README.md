@@ -67,6 +67,7 @@ read-only login's permissions: `npm run db:setup -- -RolesOnly`.
 | `PG_SSL` | `disable` (local), `require` (Supabase, cloud) or `verify` (with `PG_SSL_CA_FILE`). |
 | `AI_SERVICE_URL` | Public address of this service, e.g. `https://demoai.sadahisab.com/` (the OAuth issuer and an allowed host). Empty on your PC; on Render the Render address is used. |
 | `AI_SERVICE_SECRET` | Shared with the POS server; signs its chat tokens (HS256, kid `v1`). At least 32 characters. Empty = POS tokens refused. |
+| `POS_API_URL` | The POS data API, ending in `/api/ai/data` (the POS team gives the address). The report tools call it for questions that bring an `X-POS-Data-Token`. Empty = every tool uses SQL. Use `https` outside your own network. |
 | `PORT`, `HOST` | Where the server listens. `HOST=127.0.0.1` = this PC only; use `0.0.0.0` on a server such as OCI (Render does this itself). |
 | `AI_PROVIDER`, `AI_API_KEY` | The AI that answers: `gemini` (free tier, key from Google AI Studio), `groq`, `deepseek`, `openai` or `custom`. Empty key = chat off. |
 | `OAUTH_SECRET` | Signs sign-in tokens for the ChatGPT / Claude plugin and the chat page (32+ random characters). Changing it signs everyone out. |
@@ -182,6 +183,37 @@ unknown or disabled user or a `tid` that does not match, `503` when `AI_SERVICE_
 `Authorization` header is judged only by its token; our own chat page keeps using its sign-in cookie.
 User ids come from the POS database, so this service must read the same database (see `DATABASE_URL`).
 
+### Data from the POS data API (the data token)
+
+With each question the POS can also send `X-POS-Data-Token: <token>` ("you may read this user's business data").
+We do not check this token. We send it back to the POS as `Authorization: Bearer <token>` on every call the report
+tools make while answering that one question ([src/pos/data-api.ts](src/pos/data-api.ts)). The token is kept in memory
+for that question only. It is never saved, logged or shown to the AI. The address comes only from `POS_API_URL`;
+redirects are refused.
+
+Which tools use what:
+- **POS APIs: the 6 report tools.** Their figures follow accounting rules, so they must match the POS reports:
+  profit and loss, balance sheet, trial balance, cash and bank balances, account ledger, chart of accounts.
+  They are admin-only, and a non-admin is refused before the POS is asked.
+- **Database queries: general searches and lists** (no hidden rules): purchase invoices, customers and vendors,
+  expenses.
+- **Database queries for now:**
+  - sales invoices: they include FBR failed and invalid invoices, and the POS developer will build their API;
+  - product search: left for later;
+  - sales summary, outstanding invoices and business profile: the POS has no API for them yet.
+- **No data token** (ChatGPT, Claude, our own `/chat` page, or a POS call without the header), or no `POS_API_URL`:
+  every tool uses database queries, as before.
+- **When the POS refuses:** `400`: the AI is told what was wrong. `401`: the answer stops and asks the user to send
+  the question again (no further AI call). `403`/`404`: the POS's message. `429`: one retry after 2 seconds.
+  `500`/`503`/no answer within 20 s: "data unavailable"; the AI is told never to guess a figure.
+  `400` is sent back if `X-POS-Data-Token` is not token-shaped.
+
+**Try the real POS API with a test token:** put `POS_API_URL` and `POS_TEST_TOKEN` (from the POS team, valid up to
+8 hours) in `.env`. Then `npm run pos:check` shows each report tool's answer through the POS. `npm run pos:check -- --raw`
+shows the field names and types the POS sends, without the values. The token is never printed. The token must be for
+an active ADMIN user of a business with reporting on (otherwise the POS answers 403). In Postman, import the
+POS team's `ai-tools.openapi.yaml` and set the test token as the collection's Bearer token.
+
 Code: [src/chat/](src/chat/) (`routes.ts` sign-in and API, `agent.ts` the AI loop and its instructions,
 `ai-client.ts` the provider call, `page.ts` the page, `format.ts` tables, cards and charts). Tests use a fake AI
 ([tests/chat.test.ts](tests/chat.test.ts)) and run the formatter directly ([tests/chat-format.test.ts](tests/chat-format.test.ts)),
@@ -208,24 +240,24 @@ Run the app locally against Supabase (PowerShell): `$env:ENV_FILE=".env.supabase
 
 ## Tools
 
-| Tool | Answers |
-|---|---|
-| `get_business_profile` | Business details, branches, user, and the date range that has data |
-| `list_sales_invoices` | Find invoices by date, customer, payment/FBR status, amount |
-| `get_sales_invoice` | One invoice with items, payments, returns, FBR status |
-| `get_sales_summary` | Sales by day/week/month/customer/product/payment mode/branch |
-| `list_purchase_invoices` | Find vendor bills |
-| `get_purchase_invoice` | One bill with items and payments |
-| `search_parties` | Customers/vendors with totals and outstanding amounts |
-| `get_outstanding_invoices` | Receivables (who owes me) or payables (whom I owe), with age |
-| `list_accounts` | Chart of accounts with balances |
-| `get_account_ledger` | Any account's ledger with running balance |
-| `get_cash_and_bank_balances` | Cash and bank balances |
-| `get_trial_balance` | Trial balance |
-| `get_profit_and_loss` | Income, COGS, gross profit, expenses, net profit |
-| `get_balance_sheet` | Assets, liabilities, equity |
-| `list_expenses` | Expense-module entries by account |
-| `search_products` | Products, prices and stock on hand |
+| Tool | Answers | With a POS data token |
+|---|---|---|
+| `get_business_profile` | Business details, branches, user, and the date range that has data | SQL (no POS API yet) |
+| `list_sales_invoices` | Find invoices by date, customer, payment/FBR status, amount | SQL for now (POS API to come) |
+| `get_sales_invoice` | One invoice with items, payments, returns, FBR status | SQL for now (POS API to come) |
+| `get_sales_summary` | Sales by day/week/month/customer/product/payment mode/branch | SQL (no POS API yet) |
+| `list_purchase_invoices` | Find vendor bills | SQL |
+| `get_purchase_invoice` | One bill with items and payments | SQL |
+| `search_parties` | Customers/vendors with totals and outstanding amounts | SQL |
+| `get_outstanding_invoices` | Receivables (who owes me) or payables (whom I owe), with age | SQL (no POS API yet) |
+| `list_accounts` | Chart of accounts with balances | `GET /account/search` + `POST /report/trial-balance` |
+| `get_account_ledger` | Any account's ledger with running balance | `GET /account/search`, `POST /account/ledger/{id}` |
+| `get_cash_and_bank_balances` | Cash and bank balances | `POST /report/trial-balance` |
+| `get_trial_balance` | Trial balance | `POST /report/trial-balance` |
+| `get_profit_and_loss` | Income, COGS, gross profit, expenses, net profit | `POST /report/profit-loss` |
+| `get_balance_sheet` | Assets, liabilities, equity | `POST /report/balance-sheet` |
+| `list_expenses` | Expense-module entries by account | SQL |
+| `search_products` | Products, prices and stock on hand | SQL for now |
 
 Sales tools count **invoices**; accounting reports use **journal entries**. They can differ (see
 [docs/data-notes.md](docs/data-notes.md)), and each result says which basis it used.
@@ -239,10 +271,12 @@ src/index.ts               starts the HTTP server
 src/app.ts                 Express app: every endpoint and check, one MCP server per request, dev shortcut
 src/server.ts              MCP server: instructions for ChatGPT + tool registration
 src/chat/                  our own chat page /chat: sign-in, AI provider call, tool loop
+src/pos/data-api.ts        the POS data API client (data token, refusals, retry)
 src/auth/caller.ts         who is calling -> tenant
 src/db/                    pool, tenant guard (withTenant), time-zone helpers
-src/tools/                 the tools, grouped by area
-tests/                     smoke, tenant-isolation and accounting-correctness tests
+src/tools/                 the tools, grouped by area (`run` = SQL; the reports also have `api` = the POS data API)
+scripts/check-pos-api.ts   tries the report tools against the real POS API with a test token (npm run pos:check)
+tests/                     smoke, tenant-isolation, accounting-correctness and POS data API tests
 docs/data-notes.md         data issues found in sh_db, for DevVibe
 ```
 

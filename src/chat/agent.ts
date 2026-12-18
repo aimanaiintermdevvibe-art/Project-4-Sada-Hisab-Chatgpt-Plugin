@@ -4,8 +4,9 @@
  * For every question typed on /chat it:
  *   1. writes a briefing for the AI: who is asking, today's date, which dates have data, the rules,
  *   2. sends the conversation and the menu of 16 questions (tools) to the AI,
- *   3. when the AI asks for data, runs that question in the locked drawer, with the SAME code as the
- *      ChatGPT/Claude plugin (runReadTool), so the AI only ever sees this customer's business,
+ *   3. when the AI asks for data, runs that question with the SAME code as the ChatGPT/Claude plugin
+ *      (runReadTool): from the locked drawer, or from the POS head office when the POS sent the customer's
+ *      pass (data token) with the question, so the AI only ever sees this customer's business,
  *   4. repeats until the AI writes its final answer (at most MAX_ROUNDS times).
  * The business is always taken from the customer's sign-in, never from what the AI sends.
  */
@@ -14,6 +15,7 @@ import type { Caller } from "../auth/caller.js";
 import { config, type AiSettings } from "../config.js";
 import { Params, withTenant } from "../db/tenant.js";
 import { localDate, todayLocal } from "../db/time.js";
+import type { PosApi } from "../pos/data-api.js";
 import { ALL_TOOLS, INSTRUCTIONS, toolsFor } from "../server.js";
 import { accessSummary, onlyOwn, seesWholeBusiness } from "../tools/access.js";
 import { runReadTool } from "../tools/framework.js";
@@ -171,8 +173,8 @@ ${FORMAT_RULES}`;
 
 // ---------- Running the tools the AI asks for ----------
 
-/** Runs one tool call for this customer and returns the text handed back to the AI. */
-async function runTool(caller: Caller, call: ToolCall): Promise<string> {
+/** Runs one tool call for this customer and returns the text handed back to the AI. pos = the POS data API, if any. */
+async function runTool(caller: Caller, call: ToolCall, pos?: PosApi): Promise<string> {
   const spec = TOOL_BY_NAME.get(call.function?.name);
   if (!spec) return `Error: there is no tool named ${call.function?.name}.`;
 
@@ -186,7 +188,7 @@ async function runTool(caller: Caller, call: ToolCall): Promise<string> {
   const parsed = z.object(spec.input).safeParse(args ?? {});
   if (!parsed.success) return `Error: invalid input.\n${z.prettifyError(parsed.error)}`;
 
-  const result = await runReadTool(spec, caller, parsed.data);
+  const result = await runReadTool(spec, caller, parsed.data, pos);
   const text = result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
   const out = result.isError ? `Error: ${text}` : text;
   return out.length > MAX_TOOL_RESULT_CHARS
@@ -222,7 +224,20 @@ export interface AnswerEvents {
   signal?: AbortSignal;
 }
 
-export async function answer(settings: AiSettings, caller: Caller, turns: ChatTurn[], events: AnswerEvents = {}): Promise<ChatAnswer> {
+/** Said when the POS refused the data token (401): the user sends the question again and the POS sends a new one. */
+export const DATA_ACCESS_EXPIRED_REPLY = "Access to your business data for this question has expired. Please send your question again.";
+
+/**
+ * Answers one question. pos = the POS data API with this question's data token (only for questions from the POS);
+ * without it the tools read the database (SQL).
+ */
+export async function answer(
+  settings: AiSettings,
+  caller: Caller,
+  turns: ChatTurn[],
+  events: AnswerEvents = {},
+  pos?: PosApi,
+): Promise<ChatAnswer> {
   // For this one question: once a model has answered, keep using it (its thought signatures are in the conversation).
   let ai = settings;
   const messages: ChatMessage[] = [
@@ -273,7 +288,13 @@ export async function answer(settings: AiSettings, caller: Caller, turns: ChatTu
     for (const call of calls) {
       toolsUsed.push(call.function?.name);
       events.onTool?.(call.function?.name);
-      messages.push({ role: "tool", tool_call_id: call.id, content: await runTool(caller, call) });
+      messages.push({ role: "tool", tool_call_id: call.id, content: await runTool(caller, call, pos) });
+    }
+
+    // The POS refused the data token (missing, wrong or expired): stop here, without asking the AI again.
+    if (pos?.expired) {
+      events.onText?.(DATA_ACCESS_EXPIRED_REPLY);
+      return { reply: DATA_ACCESS_EXPIRED_REPLY, toolsUsed: [...new Set(toolsUsed)], model };
     }
   }
 

@@ -17,6 +17,10 @@
  *   - our own chat page: the chat ticket, a signed token (OAUTH_SECRET) in an HttpOnly cookie, so the page's script
  *     can never read it, and SameSite=Strict, so other websites cannot use it.
  * Like the plugin, nothing is stored on the server.
+ *
+ * The customer's pass for the POS head office: with a POS token, the POS also sends "X-POS-Data-Token". It is not
+ * checked here; the report tools hand it back to the POS data API (POS_API_URL) to read the records (pos/data-api.ts).
+ * It lives in memory for this one question only. Without it (or without POS_API_URL), the tools use SQL.
  */
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { rateLimit } from "express-rate-limit";
@@ -27,6 +31,7 @@ import type { LoginVerifier } from "../auth/login.js";
 import { messagePage, sendPage } from "../auth/login-page.js";
 import type { ServiceTokenVerifier } from "../auth/service-token.js";
 import type { AiSettings } from "../config.js";
+import { DATA_TOKEN_HEADER, isDataTokenShaped, PosDataApi } from "../pos/data-api.js";
 import { answer, type ChatTurn } from "./agent.js";
 import { AiError, type AiProblem } from "./ai-client.js";
 import { FORMAT_JS } from "./format.js";
@@ -46,6 +51,8 @@ export interface ChatOptions {
   messagesPerHour: number;
   /** Checks the POS server's token on every chat message that carries one (AI_SERVICE_SECRET). */
   serviceTokens: ServiceTokenVerifier;
+  /** The POS data API (POS_API_URL). Missing = the tools always use SQL, even when a data token comes. */
+  posApiUrl?: string;
 }
 
 const COOKIE = "sh_chat";
@@ -278,6 +285,17 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
       res.status(403).json({ error: "The token's business (tid) does not match this user." });
       return;
     }
+    // The pass for the POS data API (only with a valid POS token). Kept in memory for this question only.
+    const dataToken = req.get(DATA_TOKEN_HEADER)?.trim();
+    if (dataToken) {
+      if (!isDataTokenShaped(dataToken)) {
+        log({ level: "warn", msg: "data token refused", reason: "not token-shaped" });
+        res.status(400).json({ error: "The X-POS-Data-Token header is not a valid token." });
+        return;
+      }
+      if (o.posApiUrl) res.locals.pos = new PosDataApi(o.posApiUrl, dataToken);
+      else log({ level: "warn", msg: "data token received, but POS_API_URL is not set: the tools use SQL" });
+    }
     res.locals.caller = caller;
     res.locals.via = "pos";
     next();
@@ -325,7 +343,9 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
     }
 
     const started = Date.now();
-    const diary = { msg: "chat", via: res.locals.via ?? "page", tenant: caller.tenantId.slice(0, 8), provider: ai.provider };
+    // The POS head office window for this question (only when the POS sent a data token), else undefined = SQL
+    const pos = res.locals.pos as PosDataApi | undefined;
+    const diary = { msg: "chat", via: res.locals.via ?? "page", data: pos ? "pos_api" : "sql", tenant: caller.tenantId.slice(0, 8), provider: ai.provider };
     // The customer closed the page: stop asking the AI (saves free quota).
     const stop = new AbortController();
     res.on("close", () => {
@@ -344,7 +364,7 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
     const stream = mode === "stream" || (mode === "auto" && String(req.headers.accept ?? "").includes("text/event-stream"));
     if (!stream) {
       try {
-        const result = await answer(ai, caller, turns, { signal: stop.signal });
+        const result = await answer(ai, caller, turns, { signal: stop.signal }, pos);
         finished(result, false);
         const { reply, suggestions } = final(result.reply);
         res.json({ reply, toolsUsed: result.toolsUsed, ...(suggestions ? { suggestions } : {}) });
@@ -389,7 +409,7 @@ export function chatRoutes(o: ChatOptions): { chat: Router; agent: Router } {
           send("reset", {});
         },
         onTool: (tool) => send("status", { tool }),
-      });
+      }, pos);
       finished(result, true);
       if (separateSuggestions) {
         const tail = filter.end();

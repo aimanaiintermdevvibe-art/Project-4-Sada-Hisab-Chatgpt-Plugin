@@ -1,11 +1,54 @@
 import { z } from "zod";
+import type { PosApi } from "../pos/data-api.js";
 import { containsPattern, Params, type TenantDb } from "../db/tenant.js";
-import { dateRangeConditions, localDateTime, todayLocal } from "../db/time.js";
+import { dateRangeConditions, localDateTime, localDateTimeOf, todayLocal } from "../db/time.js";
 import { CODES, loadAccounts, naturalBalance, under, type AccountRow, type Nature } from "./accounting-data.js";
 import { checkRange, currency, fromDate, limit, refTypeLabel, round2, toDate } from "./common.js";
 import { defineTool, ToolError } from "./framework.js";
+import { debitSide, figure, num, POS_BASIS, type Paging, type PosReportAccount } from "./pos-helpers.js";
 
 const ACCOUNT_TYPES = ["ASSET", "LIABILITY", "EQUITY", "INCOME", "EXPENSE"] as const;
+
+/** An account from the POS chart of accounts (GET /account/search). */
+interface PosAccount {
+  id: string;
+  code: string;
+  name: string;
+  type?: string;
+  nature?: Nature;
+  parentId?: string | null;
+  isActive?: boolean;
+  isLedger?: boolean;
+  children?: PosAccount[];
+}
+
+/** The POS's account search, with sub-accounts (children) flattened into one list, each account once. */
+async function searchPosAccounts(pos: PosApi, search: string | undefined, max: number) {
+  const d = await pos.get<{ accounts?: PosAccount[]; pagination?: Paging }>("/account/search", { search, limit: max });
+  const seen = new Map<string, PosAccount>();
+  const walk = (list: PosAccount[] | undefined) => {
+    for (const a of list ?? []) {
+      if (!a?.id || seen.has(a.id)) continue;
+      seen.set(a.id, a);
+      walk(a.children);
+    }
+  };
+  walk(d?.accounts);
+  return { accounts: [...seen.values()].sort((a, b) => a.code.localeCompare(b.code)), total: d?.pagination?.total };
+}
+
+/** One account by code or name through the POS, like findAccount below. */
+async function findPosAccount(pos: PosApi, text: string): Promise<PosAccount> {
+  const { accounts } = await searchPosAccounts(pos, text, 20);
+  const lower = text.toLowerCase();
+  const matches = accounts.filter((a) => a.code === text || a.name.toLowerCase().includes(lower) || a.code.includes(text));
+  const exact = matches.find((a) => a.code === text || a.name.toLowerCase() === lower);
+  if (exact) return exact;
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length === 0) throw new ToolError(`No account matches "${text}". Use list_accounts to see account names and codes.`);
+  const options = matches.slice(0, 10).map((m) => `${m.code} ${m.name}`).join("; ");
+  throw new ToolError(`Several accounts match "${text}": ${options}. Ask which one, or pass its code.`);
+}
 
 const listAccounts = defineTool({
   name: "list_accounts",
@@ -50,6 +93,43 @@ const listAccounts = defineTool({
       accounts: rows.slice(0, 300),
       truncated: rows.length > 300,
       note: "Balances are on each account's normal side; a negative balance means the opposite side.",
+    };
+  },
+  // POS: the accounts from GET /account/search (it has no balances), each with its balance from the
+  // trial balance as of the date (POST /report/trial-balance). An account missing there has a zero balance.
+  async api(args, pos) {
+    const asOf = args.as_of ?? todayLocal();
+    const { accounts, total } = await searchPosAccounts(pos, args.search, 500);
+    const balances = (await pos.post<PosReportAccount[]>("/report/trial-balance", { date: asOf })) ?? [];
+    const byId = new Map(balances.map((b) => [b.id, b]));
+    const codeById = new Map(accounts.map((a) => [a.id, a.code]));
+    const rows = accounts
+      .filter((a) => args.include_inactive || a.isActive !== false)
+      .filter((a) => !args.type || a.type === args.type)
+      .map((a) => {
+        const b = byId.get(a.id);
+        // On the account's normal side: positive = normal, negative = the opposite side.
+        const balance = b ? round2((a.nature === "CREDIT" ? -1 : 1) * debitSide(b)) : 0;
+        return {
+          code: a.code,
+          name: a.name,
+          type: a.type,
+          normalSide: a.nature,
+          parentCode: a.parentId ? (codeById.get(a.parentId) ?? null) : null,
+          isPostingAccount: a.isLedger,
+          isActive: a.isActive,
+          balance,
+        };
+      })
+      .filter((a) => !args.only_with_balance || a.balance !== 0);
+    return {
+      asOf,
+      currency: currency(),
+      count: rows.length,
+      accounts: rows.slice(0, 300),
+      truncated: rows.length > 300 || (total !== undefined && total > accounts.length),
+      note: "Balances are on each account's normal side; a negative balance means the opposite side. A parent account's balance includes its sub-accounts.",
+      basis: POS_BASIS,
     };
   },
 });
@@ -204,6 +284,54 @@ const getAccountLedger = defineTool({
         "When there are more lines than the limit, the most recent ones are shown.",
     };
   },
+  // POS: find the account (GET /account/search), then POST /account/ledger/{id} with isOpeningBalance: true,
+  // so the running and closing balances include everything before the period. Figures are used as given.
+  async api(args, pos) {
+    const from = args.from ?? `${todayLocal().slice(0, 4)}-01-01`;
+    const to = args.to ?? todayLocal();
+    checkRange(from, to);
+    const account = await findPosAccount(pos, args.account);
+    const d = await pos.post<{
+      accountName?: string;
+      accountCode?: string;
+      accountNature?: Nature;
+      openingBalance?: number;
+      entries?: { date?: string; refType?: string | null; narration?: string | null; debit?: number; credit?: number; balance?: number; branch?: string; user?: string | null }[];
+      totalDebit?: number;
+      totalCredit?: number;
+      closingBalance?: number;
+    }>(`/account/ledger/${encodeURIComponent(account.id)}`, { dateFrom: from, dateTo: to, isOpeningBalance: true });
+
+    const entries = d?.entries ?? [];
+    // There is no paging: keep the most recent `limit` lines, shown oldest first.
+    const shown = entries.slice(-args.limit);
+    return {
+      account: { code: d?.accountCode ?? account.code, name: d?.accountName ?? account.name, type: account.type, normalSide: d?.accountNature ?? account.nature },
+      period: { from, to },
+      currency: currency(),
+      openingBalance: num(d?.openingBalance),
+      totalDebitIncludingOpening: num(d?.totalDebit),
+      totalCreditIncludingOpening: num(d?.totalCredit),
+      closingBalance: figure(d?.closingBalance, "closingBalance"),
+      lineCount: entries.length,
+      lines: shown.map((e) => ({
+        date: localDateTimeOf(e.date),
+        type: e.refType ? refTypeLabel(e.refType) : null,
+        narration: e.narration ?? null,
+        debit: num(e.debit),
+        credit: num(e.credit),
+        balance: num(e.balance),
+        ...(e.branch ? { branch: e.branch } : {}),
+        ...(e.user ? { by: e.user } : {}),
+      })),
+      truncated: entries.length > shown.length,
+      ...(entries.length > shown.length ? { omittedEarlierLines: entries.length - shown.length } : {}),
+      note:
+        "balance = the running balance after each line. The two totals include the opening balance. " +
+        "When there are more lines than the limit, the most recent ones are shown.",
+      basis: POS_BASIS,
+    };
+  },
 });
 
 function dayBefore(date: string): string {
@@ -254,6 +382,33 @@ const getCashAndBankBalances = defineTool({
       totalCash,
       totalBank,
       total: round2(totalCash + totalBank),
+    };
+  },
+  // POS: POST /report/trial-balance. Cash = account 10101; banks = the accounts directly under 10103.
+  // An account missing from the list has a zero balance; a CREDIT balance on these accounts = overdrawn.
+  async api(args, pos) {
+    const asOf = args.as_of ?? todayLocal();
+    const rows = (await pos.post<PosReportAccount[]>("/report/trial-balance", { date: asOf })) ?? [];
+    const cashRow = rows.find((r) => r.code === CODES.CASH);
+    const banksHeading = rows.find((r) => r.code === CODES.BANKS);
+    const withSign = (r: PosReportAccount) => {
+      const balance = round2(debitSide(r));
+      return { code: r.code, name: r.name, balance, ...(balance < 0 ? { overdrawn: true } : {}) };
+    };
+    const cash = [cashRow ? withSign(cashRow) : { code: CODES.CASH, name: "Cash", balance: 0 }];
+    const banks = banksHeading ? rows.filter((r) => r.parentId === banksHeading.id).map(withSign) : [];
+    const totalCash = round2(cash.reduce((s, r) => s + r.balance, 0));
+    const totalBank = round2(banks.reduce((s, r) => s + r.balance, 0));
+    return {
+      asOf,
+      currency: currency(),
+      cash,
+      banks,
+      totalCash,
+      totalBank,
+      total: round2(totalCash + totalBank),
+      note: "Bank accounts with a zero balance are not listed. The POS does not give account numbers or types here.",
+      basis: POS_BASIS,
     };
   },
 });

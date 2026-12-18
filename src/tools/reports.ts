@@ -9,10 +9,22 @@ import {
 } from "./accounting-data.js";
 import { checkRange, currency, fromDate, round2, toDate } from "./common.js";
 import { defineTool } from "./framework.js";
+import { debitSide, figure, num, POS_BASIS, type PosReportAccount } from "./pos-helpers.js";
 
 const JOURNAL_BASIS =
   "Built from posted journal entries (the accounting books). Invoice-based figures from get_sales_summary " +
   "can differ, e.g. for invoices recorded before accounting postings were enabled.";
+
+const HEADINGS_NOTE =
+  "Rows with heading: true are group headings whose amount already includes the accounts listed under them: " +
+  "never add them to those accounts.";
+
+/** A POS report's account rows for the AI: accounts with an amount, group headings marked. */
+function reportRows(rows: PosReportAccount[] | undefined) {
+  return (rows ?? [])
+    .filter((r) => (num(r.balance) ?? 0) !== 0)
+    .map((r) => ({ code: r.code, name: r.name, amount: num(r.balance), ...(r.isLedger === false ? { heading: true } : {}) }));
+}
 
 interface Line {
   code: string;
@@ -78,6 +90,40 @@ const getTrialBalance = defineTool({
       basis: JOURNAL_BASIS,
     };
   },
+  // POS: POST /report/trial-balance. Rows are accounts with a balance plus their parent headings;
+  // the totals add up the posting accounts only (headings already include them).
+  async api(args, pos) {
+    const asOf = args.as_of ?? todayLocal();
+    const rows = (await pos.post<PosReportAccount[]>("/report/trial-balance", { date: asOf })) ?? [];
+    const accounts = rows
+      .map((r) => {
+        const net = round2(debitSide(r));
+        return {
+          code: r.code,
+          name: r.name,
+          type: r.type,
+          debit: net > 0 ? net : 0,
+          credit: net < 0 ? -net : 0,
+          ...(r.isLedger === false ? { heading: true } : {}),
+        };
+      })
+      .filter((r) => r.debit !== 0 || r.credit !== 0);
+    const posting = accounts.filter((r) => !r.heading);
+    const totalDebit = round2(posting.reduce((s, r) => s + r.debit, 0));
+    const totalCredit = round2(posting.reduce((s, r) => s + r.credit, 0));
+    const difference = round2(totalDebit - totalCredit);
+    return {
+      asOf,
+      currency: currency(),
+      accounts,
+      totalDebit,
+      totalCredit,
+      difference,
+      isBalanced: difference === 0,
+      note: `${HEADINGS_NOTE} totalDebit and totalCredit add up the other rows only.`,
+      basis: POS_BASIS,
+    };
+  },
 });
 
 const getProfitAndLoss = defineTool({
@@ -116,6 +162,30 @@ const getProfitAndLoss = defineTool({
       netProfit: round2(grossProfit - otherExpenses.total),
       ...(warning ? { warning } : {}),
       basis: JOURNAL_BASIS,
+    };
+  },
+  // POS: POST /report/profit-loss. totalIncome, totalExpense and netProfit are used exactly as the POS gives them
+  // (adding up the rows can differ: some rows are group headings).
+  async api(args, pos) {
+    const from = args.from ?? yearStartLocal();
+    const to = args.to ?? todayLocal();
+    checkRange(from, to);
+    const d = await pos.post<{ income?: PosReportAccount[]; expenses?: PosReportAccount[]; totalIncome?: number; totalExpense?: number; netProfit?: number }>(
+      "/report/profit-loss",
+      { dateFrom: from, dateTo: to },
+    );
+    const netProfit = figure(d?.netProfit, "netProfit");
+    return {
+      period: { from, to },
+      currency: currency(),
+      income: reportRows(d?.income),
+      totalIncome: figure(d?.totalIncome, "totalIncome"),
+      expenses: reportRows(d?.expenses),
+      totalExpense: figure(d?.totalExpense, "totalExpense"),
+      netProfit,
+      result: netProfit < 0 ? "loss" : "profit",
+      note: HEADINGS_NOTE,
+      basis: POS_BASIS,
     };
   },
 });
@@ -164,6 +234,40 @@ const getBalanceSheet = defineTool({
       isBalanced: difference === 0,
       ...(warning ? { warning } : {}),
       basis: JOURNAL_BASIS,
+    };
+  },
+  // POS: POST /report/balance-sheet. totalEquity already includes retainedEarnings.
+  async api(args, pos) {
+    const asOf = args.as_of ?? todayLocal();
+    const d = await pos.post<{
+      assets?: PosReportAccount[];
+      liabilities?: PosReportAccount[];
+      equity?: PosReportAccount[];
+      retainedEarnings?: number;
+      totalAssets?: number;
+      totalLiabilities?: number;
+      totalEquity?: number;
+    }>("/report/balance-sheet", { date: asOf });
+    const totalAssets = figure(d?.totalAssets, "totalAssets");
+    const totalLiabilities = figure(d?.totalLiabilities, "totalLiabilities");
+    const totalEquity = figure(d?.totalEquity, "totalEquity");
+    const liabilitiesAndEquity = round2(totalLiabilities + totalEquity);
+    const difference = round2(totalAssets - liabilitiesAndEquity);
+    return {
+      asOf,
+      currency: currency(),
+      assets: reportRows(d?.assets),
+      liabilities: reportRows(d?.liabilities),
+      equity: reportRows(d?.equity),
+      retainedEarnings: num(d?.retainedEarnings),
+      totalAssets,
+      totalLiabilities,
+      totalEquity,
+      totalLiabilitiesAndEquity: liabilitiesAndEquity,
+      difference,
+      isBalanced: difference === 0,
+      note: `totalEquity already includes retainedEarnings (profit to date). ${HEADINGS_NOTE}`,
+      basis: POS_BASIS,
     };
   },
 });

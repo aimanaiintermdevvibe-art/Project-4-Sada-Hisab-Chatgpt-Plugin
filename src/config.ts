@@ -138,6 +138,9 @@ const schema = z
     // Shared with the POS server: it signs a token (HS256, kid "v1") for every chat message with this secret.
     // Empty = chat requests with a POS token are refused (503); the chat page's own sign-in still works.
     AI_SERVICE_SECRET: optional(z.string().min(32, "AI_SERVICE_SECRET must be at least 32 characters")),
+    // The POS data API the report tools call instead of SQL, e.g. https://<POS API address>/api/ai/data (given by the
+    // POS team). Used only for questions that bring a data token (X-POS-Data-Token). Empty = every tool uses SQL.
+    POS_API_URL: optional(z.url().refine((u) => /^https?:\/\//i.test(u), "must start with http:// or https://")),
 
     // ---------- Chat page /chat (our own chatbot, optional) ----------
     // Which AI answers in the chat page. Not needed for the ChatGPT/Claude plugin.
@@ -254,6 +257,8 @@ export const config = {
   /** e.g. https://saada-hisaab-mcp.onrender.com (no trailing slash). */
   PUBLIC_BASE_URL: publicBaseUrl,
   ALLOWED_HOSTS: [...new Set([...c.ALLOWED_HOSTS, ...extraHosts])],
+  /** e.g. https://<POS API address>/api/ai/data (no trailing slash), or undefined (tools use SQL). */
+  POS_API_URL: c.POS_API_URL?.replace(/\/+$/, ""),
   /** The chat page's AI, or undefined when AI_API_KEY is not set (chat page off). */
   AI: ai,
 };

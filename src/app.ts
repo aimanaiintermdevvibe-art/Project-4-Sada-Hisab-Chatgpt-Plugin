@@ -54,6 +54,8 @@ export interface AppOptions {
   ai?: AiSettings | null;
   /** The secret the POS server signs chat tokens with. Defaults to AI_SERVICE_SECRET; tests pass their own. */
   aiServiceSecret?: string | null;
+  /** The POS data API the tools call (with the question's data token). Defaults to POS_API_URL; null = SQL only. */
+  posApiUrl?: string | null;
 }
 
 // The front desk's diary: writes one line into the server logs (Render: Logs tab)
@@ -221,6 +223,8 @@ export function createApp(options: AppOptions = {}) {
     serviceTokens: new ServiceTokenVerifier({
       [SERVICE_TOKEN.currentKid]: options.aiServiceSecret === undefined ? config.AI_SERVICE_SECRET : (options.aiServiceSecret ?? undefined),
     }),
+    // The POS head office: the tools ask it for the records when the POS sends a data token with the question
+    posApiUrl: options.posApiUrl === undefined ? config.POS_API_URL : (options.posApiUrl ?? undefined),
   });
   app.use("/chat", chat.chat);
   // POST /api/agent/message (one JSON reply) and /api/agent/message/stream (streamed): a POS token on every call
