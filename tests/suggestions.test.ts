@@ -11,6 +11,7 @@ describe("splitSuggestions", () => {
     ["with backticks", `${BODY}\n\n${F}suggest\n["Show my expenses", "Top customers"]\n${F}`],
     ["suggestions with backticks, trailing comma", `${BODY}\n\n${F}suggestions\n["Show my expenses", "Top customers",]\n${F}`],
     ["one line, no backticks", `${BODY}\n\nsuggest ["Show my expenses", "Top customers"]`],
+    ["one line, no backticks, no space (seen in the POS chat)", `${BODY}\n\nsuggest["Show my expenses", "Top customers"]`],
     ["own line, no backticks", `${BODY}\n\nsuggest\n["Show my expenses", "Top customers"]`],
     ["a plain list inside backticks", `${BODY}\n\n${F}suggest\n- Show my expenses\n- Top customers\n${F}`],
     ["unclosed block at the end", `${BODY}\n\n${F}suggest\n["Show my expenses", "Top customers"]`],
@@ -35,6 +36,7 @@ describe("SuggestionFilter (streaming)", () => {
   const texts = [
     `${BODY}\n\n${F}suggest\n["Show my expenses", "Top customers"]\n${F}`,
     `${BODY}\n\nsuggest ["Show my expenses", "Top customers"]`,
+    `${BODY}\n\nsuggest["Show my expenses", "Top customers"]`,
     `${BODY}\n\nsuggest\n\n["Show my expenses", "Top customers"]`,
     `Suggested next step: check stock.\n${BODY}`,
     `${F}kpi\n[{"label":"Net","value":"840"}]\n${F}\n${BODY}`,
